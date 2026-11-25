@@ -173,6 +173,8 @@ import DBOS.SystemDB
     listWorkflowsStepName,
     newWorkflow,
     resumeStepName,
+    ResumeOptions (..),
+    defaultResumeOptions,
     rewindStepName,
     setWorkflowDelayStepName,
     streamClosedSentinel,
@@ -463,7 +465,7 @@ scenarioResumeMissing :: forall m. (MonadAsync m, MonadDelay m, MonadMonotonicTi
 scenarioResumeMissing fx = do
   bracket fx.mfNewDBOS shutdown $ \dbos -> do
     _ <- fx.mfLaunch dbos
-    resumed <- resumeWorkflows dbos [WorkflowId "never-existed"] Nothing
+    resumed <- resumeWorkflows dbos [WorkflowId "never-existed"] defaultResumeOptions
     case resumed of
       Left (SystemDatabase (SystemDB.NonExistentWorkflow {workflowIds})) -> pure workflowIds
       other -> throwIO (userError ("expected a non-existent-workflow refusal, got: " <> show other))
@@ -509,7 +511,8 @@ scenarioCancelResumeRun fx = do
           Left err -> throwIO (userError (show err))
           Right mStatus -> pure mStatus
     before <- readTVarIO ran
-    resumed <- resumeWorkflows dbos [wid] Nothing
+    let QueueName internal = internalQueueName
+    resumed <- resumeWorkflows dbos [wid] (defaultResumeOptions {resumeQueueName = Just internal})
     resumedIds <- case resumed of
       Left err -> throwIO (userError (show err))
       Right ids -> pure [t | WorkflowId t <- ids]
@@ -557,7 +560,8 @@ scenarioResumeOntoQueue fx = do
       Left err -> throwIO (userError (show err))
       Right _ -> pure ()
     _ <- cancelWorkflows dbos [wid] False
-    resumed <- resumeWorkflows dbos [wid] Nothing
+    let QueueName internal = internalQueueName
+    resumed <- resumeWorkflows dbos [wid] (defaultResumeOptions {resumeQueueName = Just internal})
     case resumed of
       Left err -> throwIO (userError (show err))
       Right _ -> pure ()
@@ -885,7 +889,7 @@ scenarioSingular fx = do
       Left err -> throwIO (userError (show err))
       Right () -> pure ()
     afterCancel <- getWorkflowStatus dbos (wid 1)
-    resumed <- resumeWorkflow dbos (wid 1) Nothing
+    resumed <- resumeWorkflow dbos (wid 1) defaultResumeOptions
     case resumed of
       Left err -> throwIO (userError (show err))
       Right _ -> pure ()
@@ -1080,7 +1084,7 @@ scenarioResumeAfterCancelAdoptsOwner fx = do
       other -> throwIO (userError ("expected the cancel to land, got: " <> show other))
     atomically (writeTVar release True)
     waitCount heard 1 "the body never heard of the cancel"
-    resumed <- resumeWorkflows dbos [wid] Nothing
+    resumed <- resumeWorkflows dbos [wid] defaultResumeOptions
     case resumed of
       Right [resumedId] | resumedId == wid -> pure ()
       other -> throwIO (userError ("expected the resume to land, got: " <> show other))
@@ -1353,7 +1357,7 @@ scenarioSupervisorManagesFreely fx = do
         superBody :: forall exec. () -> WorkflowCtx exec m -> m (Either (Error EngineOnly) (([Text], Text, Text, Text), (Int, Int, [Text], Int)))
         superBody _ wctx = do
           cancelled <- orThrow "cancel" =<< cancelWorkflowsInWorkflow wctx [t1] False
-          resumedHandle <- orThrow "resume" =<< resumeWorkflowInWorkflow wctx t1 Nothing
+          resumedHandle <- orThrow "resume" =<< resumeWorkflowInWorkflow wctx t1 defaultResumeOptions
           forkedHandle <- orThrow "fork" =<< forkWorkflowInWorkflow wctx t2 Nothing defaultForkOptions
           rewoundHandle <- orThrow "rewind" =<< rewindWorkflowInWorkflow wctx t3 (defaultRewindOptions {rewindStartStep = 0})
           deleted <- orThrow "delete" =<< deleteWorkflowsInWorkflow wctx [t4] False
@@ -2105,7 +2109,7 @@ scenarioBulkCancelResume fx = do
     cancelledIds <- case cancelled of
       Left err -> throwIO (userError (show err))
       Right ids -> pure [t | WorkflowId t <- ids]
-    resumed <- resumeWorkflows dbos [first, second] Nothing
+    resumed <- resumeWorkflows dbos [first, second] defaultResumeOptions
     resumedIds <- case resumed of
       Left err -> throwIO (userError (show err))
       Right ids -> pure [t | WorkflowId t <- ids]
@@ -2385,7 +2389,7 @@ scenarioSelfCancelResume fx = do
           let cancelledText = case cancelled of
                 Left err -> Text.pack (show err)
                 Right _ -> "cancelled"
-          resumed <- resumeWorkflowsInWorkflow wctx [WorkflowId ownId] Nothing
+          resumed <- resumeWorkflowsInWorkflow wctx [WorkflowId ownId] defaultResumeOptions
           let resumedText = case resumed of
                 Left err -> Text.pack (show err)
                 Right _ -> "resumed"

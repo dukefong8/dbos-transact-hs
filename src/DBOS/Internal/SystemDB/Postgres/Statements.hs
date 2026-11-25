@@ -126,14 +126,17 @@ module DBOS.Internal.SystemDB.Postgres.Statements
     dequeuePartitionConcurrencyCountStatement,
     showIdleTimeoutStatement,
     tryAdvisoryLockStatement,
+    tryClaimLockStatement,
     latestVersionNamedStatement,
     latestVersionUnnamedStatement,
     latestVersionNameTx,
     dequeueCandidatesNowaitStatement,
     dequeueCandidatesSkipLockedStatement,
     dequeueClaimStatement,
-    partitionSweepCandidatesStatement,
-    partitionSweepRandomCandidatesStatement,
+    partitionSweepPartitionsStatement,
+    partitionSweepRandomPartitionsStatement,
+    partitionSweepHeadsStatement,
+    partitionSweepHeldStatement,
     partitionSweepLockStatement,
     partitionSweepFlipStatement,
     DebounceBounceParams (..),
@@ -1234,10 +1237,11 @@ data ForkParams = ForkParams
     forkIds                :: [Text],
     forkSteps              :: [Int32],
     forkAppVersion         :: Maybe Text,
-    forkQueue              :: Text,
+    forkQueue              :: Maybe Text,
     forkPartitionKey       :: Maybe Text,
     forkTimeoutMs          :: Maybe Int64,
     forkAppName            :: Maybe Text,
+    forkInternalQueue      :: Text,
     forkReplaceFrom        :: [Text],
     forkReplaceTo          :: [Text],
     forkCopiesAnything     :: Bool
@@ -1279,9 +1283,10 @@ forkTx params = do
 data RewindParams = RewindParams
   { rewindWorkflowId    :: Text,
     rewindStartStep     :: Int32,
-    rewindQueueName     :: Text,
+    rewindQueueName     :: Maybe Text,
     rewindPartitionKey  :: Maybe Text,
     rewindAppVersion    :: Maybe Text,
+    rewindInternalQueue :: Text,
     rewindCaller        :: Maybe StepCaller,
     rewindStartedAt     :: Int64,
     rewindCompletedAt   :: Int64,
@@ -1373,7 +1378,8 @@ rewindTx executorId params = do
           status,
           params.rewindQueueName,
           params.rewindPartitionKey,
-          params.rewindAppVersion
+          params.rewindAppVersion,
+          params.rewindInternalQueue
         )
         rewindUpdateStatement
 
@@ -1618,13 +1624,13 @@ rewindDeleteOutputStatement =
 -- anything moved the row since, the rewind would re-enqueue a workflow in
 -- a state it never checked. The timeout is kept so the dequeue derives a
 -- fresh deadline.
-rewindUpdateStatement :: Statement.Statement (Text, Text, Text, Maybe Text, Maybe Text) Int64
+rewindUpdateStatement :: Statement.Statement (Text, Text, Maybe Text, Maybe Text, Maybe Text, Text) Int64
 rewindUpdateStatement =
   Statement.preparable sql encoder (Decoders.rowsAffected)
   where
     sql =
-      "update dbos.workflow_status set status = 'ENQUEUED', queue_name = $3, \
-      \queue_partition_key = $4, \
+      "update dbos.workflow_status set status = 'ENQUEUED', queue_name = coalesce($3, nullif(queue_name, ''), $6), \
+      \queue_partition_key = coalesce($4, nullif(queue_partition_key, '')), \
       \application_version = coalesce($5, application_version), \
       \recovery_attempts = 0, owner_xid = null, \
       \workflow_deadline_epoch_ms = null, deduplication_id = null, \
@@ -1632,11 +1638,12 @@ rewindUpdateStatement =
       \output = null, error = null, updated_at = (extract(epoch from now()) * 1000)::bigint \
       \where workflow_uuid = $1 and status = $2"
     encoder =
-      contramap (\(wid, _, _, _, _) -> wid) (Encoders.param (Encoders.nonNullable Encoders.text))
-        <> contramap (\(_, status, _, _, _) -> status) (Encoders.param (Encoders.nonNullable Encoders.text))
-        <> contramap (\(_, _, queue, _, _) -> queue) (Encoders.param (Encoders.nonNullable Encoders.text))
-        <> contramap (\(_, _, _, partitionKey, _) -> partitionKey) (Encoders.param (Encoders.nullable Encoders.text))
-        <> contramap (\(_, _, _, _, version) -> version) (Encoders.param (Encoders.nullable Encoders.text))
+      contramap (\(wid, _, _, _, _, _) -> wid) (Encoders.param (Encoders.nonNullable Encoders.text))
+        <> contramap (\(_, status, _, _, _, _) -> status) (Encoders.param (Encoders.nonNullable Encoders.text))
+        <> contramap (\(_, _, queue, _, _, _) -> queue) (Encoders.param (Encoders.nullable Encoders.text))
+        <> contramap (\(_, _, _, partitionKey, _, _) -> partitionKey) (Encoders.param (Encoders.nullable Encoders.text))
+        <> contramap (\(_, _, _, _, version, _) -> version) (Encoders.param (Encoders.nullable Encoders.text))
+        <> contramap (\(_, _, _, _, _, internal) -> internal) (Encoders.param (Encoders.nonNullable Encoders.text))
 
 -- | The sources that exist, so a fork can report the rest.
 existingSourcesStatement :: Statement.Statement [Text] [Text]
@@ -1649,10 +1656,10 @@ existingSourcesStatement =
     textArray = Encoders.foldableArray (Encoders.nonNullable Encoders.text)
 
 -- | The fork rows: queued, inheriting the source's identity, pointed back
--- at the source, on the internal queue unless told otherwise. The input
+-- at the source, on the source's queue unless told otherwise. The input
 -- travels separately, into @workflow_input@, so readers find it where they
 -- look first.
-forkInsertStatement :: Statement.Statement ([Text], [Text], [Int32], Maybe Text, Text, Maybe Text, Maybe Int64, Maybe Text) Int64
+forkInsertStatement :: Statement.Statement ([Text], [Text], [Int32], Maybe Text, Maybe Text, Maybe Text, Maybe Int64, Maybe Text, Text) Int64
 forkInsertStatement =
   Statement.preparable sql encoder (Decoders.rowsAffected)
   where
@@ -1660,24 +1667,27 @@ forkInsertStatement =
       "insert into dbos.workflow_status (workflow_uuid, status, name, class_name, config_name, \
       \application_version, application_id, authenticated_user, authenticated_roles, \
       \assumed_role, serialization, request, queue_name, \
-      \queue_partition_key, forked_from, attributes, workflow_timeout_ms, application_name) \
+      \queue_partition_key, priority, forked_from, attributes, workflow_timeout_ms, application_name) \
       \select m.fork_id, 'ENQUEUED', w.name, w.class_name, w.config_name, \
       \  coalesce($4, w.application_version), w.application_id, w.authenticated_user, \
       \  w.authenticated_roles, w.assumed_role, w.serialization, w.request, \
-      \  $5, $6, w.workflow_uuid, w.attributes, $7, coalesce(w.application_name, $8) \
+      \  coalesce($5, nullif(w.queue_name, ''), $9), \
+      \  coalesce($6, nullif(w.queue_partition_key, '')), coalesce(w.priority, 0), \
+      \  w.workflow_uuid, w.attributes, $7, coalesce(w.application_name, $8) \
       \from unnest($1::text[], $2::text[], $3::int4[]) as m(source_id, fork_id, start_step) \
       \join dbos.workflow_status w on w.workflow_uuid = m.source_id"
     textArray = Encoders.param (Encoders.nonNullable (Encoders.foldableArray (Encoders.nonNullable Encoders.text)))
     int4Array = Encoders.param (Encoders.nonNullable (Encoders.foldableArray (Encoders.nonNullable Encoders.int4)))
     encoder =
-      contramap (\(a, _, _, _, _, _, _, _) -> a) textArray
-        <> contramap (\(_, b, _, _, _, _, _, _) -> b) textArray
-        <> contramap (\(_, _, c, _, _, _, _, _) -> c) int4Array
-        <> contramap (\(_, _, _, d, _, _, _, _) -> d) (Encoders.param (Encoders.nullable Encoders.text))
-        <> contramap (\(_, _, _, _, e, _, _, _) -> e) (Encoders.param (Encoders.nonNullable Encoders.text))
-        <> contramap (\(_, _, _, _, _, f, _, _) -> f) (Encoders.param (Encoders.nullable Encoders.text))
-        <> contramap (\(_, _, _, _, _, _, g, _) -> g) (Encoders.param (Encoders.nullable Encoders.int8))
-        <> contramap (\(_, _, _, _, _, _, _, h) -> h) (Encoders.param (Encoders.nullable Encoders.text))
+      contramap (\(a, _, _, _, _, _, _, _, _) -> a) textArray
+        <> contramap (\(_, b, _, _, _, _, _, _, _) -> b) textArray
+        <> contramap (\(_, _, c, _, _, _, _, _, _) -> c) int4Array
+        <> contramap (\(_, _, _, d, _, _, _, _, _) -> d) (Encoders.param (Encoders.nullable Encoders.text))
+        <> contramap (\(_, _, _, _, e, _, _, _, _) -> e) (Encoders.param (Encoders.nullable Encoders.text))
+        <> contramap (\(_, _, _, _, _, f, _, _, _) -> f) (Encoders.param (Encoders.nullable Encoders.text))
+        <> contramap (\(_, _, _, _, _, _, g, _, _) -> g) (Encoders.param (Encoders.nullable Encoders.int8))
+        <> contramap (\(_, _, _, _, _, _, _, h, _) -> h) (Encoders.param (Encoders.nullable Encoders.text))
+        <> contramap (\(_, _, _, _, _, _, _, _, i) -> i) (Encoders.param (Encoders.nonNullable Encoders.text))
 
 -- | Copies each fork's input under the fork's id, reading it the way
 -- every reader reads it: the payload table first, the legacy column for a
@@ -1707,7 +1717,7 @@ markForkedFromStatement =
     (Encoders.param (Encoders.nonNullable (Encoders.foldableArray (Encoders.nonNullable Encoders.text))))
     (Decoders.rowsAffected)
 
-forkInsertParams :: ForkParams -> ([Text], [Text], [Int32], Maybe Text, Text, Maybe Text, Maybe Int64, Maybe Text)
+forkInsertParams :: ForkParams -> ([Text], [Text], [Int32], Maybe Text, Maybe Text, Maybe Text, Maybe Int64, Maybe Text, Text)
 forkInsertParams params =
   ( params.forkSources,
     params.forkIds,
@@ -1716,7 +1726,8 @@ forkInsertParams params =
     params.forkQueue,
     params.forkPartitionKey,
     params.forkTimeoutMs,
-    params.forkAppName
+    params.forkAppName,
+    params.forkInternalQueue
   )
 
 forkCopyStepsParams :: ForkParams -> ([Text], [Text], [Int32], [Text], [Text], Maybe Text)
@@ -1860,14 +1871,14 @@ transitionDelayedSession applicationName =
 
 -- | Cancels the ids that are still live, releasing what a cancelled
 -- workflow should not hold. The terminal-status guard is what makes
--- cancellation safe to repeat. Mirrors @cancel_batch@.
+-- cancellation safe to repeat. The queue is kept so a later resume finds
+-- where it came from. Mirrors @cancel_batch@.
 cancelBatchStatement :: Statement.Statement [Text] [Text]
 cancelBatchStatement =
   Statement.preparable
     "update dbos.workflow_status \
     \set status = 'CANCELLED', \
     \  owner_xid = null, \
-    \  queue_name = null, \
     \  deduplication_id = null, \
     \  started_at_epoch_ms = null, \
     \  updated_at = (extract(epoch from now()) * 1000)::bigint, \
@@ -1910,7 +1921,6 @@ cancelIfTimedOutStatement workflowId ownerXid =
     update dbos.workflow_status
     set status = 'CANCELLED',
       owner_xid = null,
-      queue_name = null,
       deduplication_id = null,
       started_at_epoch_ms = null,
       updated_at = (extract(epoch from now()) * 1000)::bigint,
@@ -1937,7 +1947,6 @@ cancelTimedOutWorkflowsSession applicationName limit =
       update dbos.workflow_status
       set status = 'CANCELLED',
         owner_xid = null,
-        queue_name = null,
         deduplication_id = null,
         started_at_epoch_ms = null,
         updated_at = (extract(epoch from now()) * 1000)::bigint,
@@ -1966,7 +1975,6 @@ deadLetterWorkflowsSession workflowIds minRecoveryAttempts =
       update dbos.workflow_status
       set status = 'MAX_RECOVERY_ATTEMPTS_EXCEEDED',
         owner_xid = null,
-        queue_name = null,
         deduplication_id = null,
         started_at_epoch_ms = null,
         updated_at = (extract(epoch from now()) * 1000)::bigint,
@@ -1993,12 +2001,13 @@ existingWorkflowsSession workflowIds = Session.statement workflowIds existingWor
 -- | Resumes the ids that have not finished: the status guard leaves a
 -- success or an error alone rather than overwriting its result. Mirrors
 -- @resume_workflows@.
-resumeWorkflowsStatement :: Statement.Statement ([Text], Maybe Text) [Text]
+resumeWorkflowsStatement :: Statement.Statement ([Text], Maybe Text, Maybe Text, Text) [Text]
 resumeWorkflowsStatement =
   Statement.preparable
     "update dbos.workflow_status \
     \set status = 'ENQUEUED', \
-    \  queue_name = $2, \
+    \  queue_name = coalesce($2, nullif(queue_name, ''), $4), \
+    \  queue_partition_key = coalesce($3, nullif(queue_partition_key, '')), \
     \  recovery_attempts = 0, \
     \  workflow_deadline_epoch_ms = null, \
     \  owner_xid = null, \
@@ -2008,13 +2017,15 @@ resumeWorkflowsStatement =
     \  updated_at = (extract(epoch from now()) * 1000)::bigint \
     \where workflow_uuid = any($1) and status not in ('SUCCESS', 'ERROR') \
     \returning workflow_uuid"
-    ( contramap fst (Encoders.param (Encoders.nonNullable (Encoders.foldableArray (Encoders.nonNullable Encoders.text))))
-        <> contramap snd (Encoders.param (Encoders.nullable Encoders.text))
+    ( contramap (\(ids, _, _, _) -> ids) (Encoders.param (Encoders.nonNullable (Encoders.foldableArray (Encoders.nonNullable Encoders.text))))
+        <> contramap (\(_, queue, _, _) -> queue) (Encoders.param (Encoders.nullable Encoders.text))
+        <> contramap (\(_, _, partition, _) -> partition) (Encoders.param (Encoders.nullable Encoders.text))
+        <> contramap (\(_, _, _, internal) -> internal) (Encoders.param (Encoders.nonNullable Encoders.text))
     )
     (Decoders.rowList (Decoders.column (Decoders.nonNullable Decoders.text)))
 
-resumeWorkflowsSession :: [Text] -> Maybe Text -> Session.Session [Text]
-resumeWorkflowsSession workflowIds queue = Session.statement (workflowIds, queue) resumeWorkflowsStatement
+resumeWorkflowsSession :: [Text] -> Maybe Text -> Maybe Text -> Text -> Session.Session [Text]
+resumeWorkflowsSession workflowIds queue partition internal = Session.statement (workflowIds, queue, partition, internal) resumeWorkflowsStatement
 
 -- | Deletes the ids, whatever their status. Mirrors @delete_workflows@.
 deleteWorkflowsSession :: [Text] -> Session.Session Int64
@@ -2889,6 +2900,18 @@ tryAdvisoryLockStatement =
     (contramap id (Encoders.param (Encoders.nonNullable Encoders.int8)))
     (Decoders.singleRow (Decoders.column (Decoders.nonNullable Decoders.bool)))
 
+-- | Whether a shared-budget claim may proceed: a transaction-scoped
+-- advisory lock on the budget's scope, taken before counting anything.
+-- A held lock means a peer is counting the same budget; the claim reports
+-- it and dispatches nothing. Mirrors the oracle's
+-- @pg_try_advisory_xact_lock@ on the claim scope.
+tryClaimLockStatement :: Statement.Statement Int64 Bool
+tryClaimLockStatement =
+  Statement.preparable
+    "select pg_try_advisory_xact_lock($1)"
+    (contramap id (Encoders.param (Encoders.nonNullable Encoders.int8)))
+    (Decoders.singleRow (Decoders.column (Decoders.nonNullable Decoders.bool)))
+
 -- | The candidates for one claim: the queue's eligible head, priority first,
 -- locked so a rival process cannot take them. @$5@ says the caller's version
 -- is the latest, which admits unversioned rows; @$6@ is the task budget
@@ -2959,18 +2982,21 @@ dequeueClaimStatement =
     )
     (Decoders.rowList (Decoders.column (Decoders.nonNullable Decoders.text)))
 
--- | One head per partition with no pending work, for the partition sweep.
--- @$4@ bounds the sweep, @$5@ is the @is_latest@ flag. The two orderings are
--- separate statements: a bounded sweep takes a random sample of partitions,
--- an unbounded one walks the keys in order.
-partitionSweepCandidatesStatement :: Statement.Statement (Text, Maybe Text, Text, Int64, Bool) [Text]
-partitionSweepCandidatesStatement = partitionSweepCandidates "partitions.pk asc"
+-- | Idle partitions with an eligible head, for the sweep's walk: the same
+-- loose index scan @get_queue_partitions@ uses, then each partition's head.
+-- @$4@ bounds the walk, @$5@ is the @is_latest@ flag. The walk takes no lock
+-- and claims nothing; each batch below picks their heads again under its
+-- locks. The two orderings are separate statements: a bounded sweep takes a
+-- random sample of partitions, an unbounded one walks the keys in order.
+-- Mirrors the oracle's partition walk.
+partitionSweepPartitionsStatement :: Statement.Statement (Text, Maybe Text, Text, Int64, Bool) [Text]
+partitionSweepPartitionsStatement = partitionSweepPartitions "partitions.pk asc"
 
-partitionSweepRandomCandidatesStatement :: Statement.Statement (Text, Maybe Text, Text, Int64, Bool) [Text]
-partitionSweepRandomCandidatesStatement = partitionSweepCandidates "random()"
+partitionSweepRandomPartitionsStatement :: Statement.Statement (Text, Maybe Text, Text, Int64, Bool) [Text]
+partitionSweepRandomPartitionsStatement = partitionSweepPartitions "random()"
 
-partitionSweepCandidates :: Text -> Statement.Statement (Text, Maybe Text, Text, Int64, Bool) [Text]
-partitionSweepCandidates sweepOrder =
+partitionSweepPartitions :: Text -> Statement.Statement (Text, Maybe Text, Text, Int64, Bool) [Text]
+partitionSweepPartitions sweepOrder =
   Statement.preparable
     ( "with recursive partitions as ( \
       \(select min(queue_partition_key) as pk from dbos.workflow_status \
@@ -2990,7 +3016,7 @@ partitionSweepCandidates sweepOrder =
       \order by "
         <> sweepOrder
         <> " limit $4 ) \
-      \select head.workflow_uuid from chosen join lateral ( \
+      \select chosen.pk from chosen join lateral ( \
       \select workflow_uuid from dbos.workflow_status \
       \where queue_name = $1 and status = 'ENQUEUED' \
       \and ($2::text is null or application_name = $2 or application_name is null) \
@@ -3006,51 +3032,96 @@ partitionSweepCandidates sweepOrder =
     )
     (Decoders.rowList (Decoders.column (Decoders.nonNullable Decoders.text)))
 
+-- | The heads of one batch's held partitions, picked again under the batch's
+-- locks: what the locks' previous holders committed, and any head that
+-- arrived since the walk, is what this sees. @$4@ is the held partitions.
+-- Mirrors the oracle's per-batch head lookup.
+partitionSweepHeadsStatement :: Statement.Statement (Text, Maybe Text, Text, [Text], Bool) [(Text, Text)]
+partitionSweepHeadsStatement =
+  Statement.preparable
+    ( "select head.workflow_uuid, batch.pk from unnest($4::text[]) as batch(pk) \
+      \join lateral ( \
+      \select workflow_uuid from dbos.workflow_status \
+      \where queue_name = $1 and status = 'ENQUEUED' \
+      \and ($2::text is null or application_name = $2 or application_name is null) \
+      \and queue_partition_key = batch.pk \
+      \and (application_version = $3 or ($5::bool and application_version is null)) \
+      \order by priority asc, created_at asc, workflow_uuid asc limit 1 ) head on true \
+      \where not exists ( \
+      \select 1 from dbos.workflow_status \
+      \where queue_name = $1 and status = 'PENDING' \
+      \and queue_partition_key is not null and queue_partition_key = batch.pk ) \
+      \order by batch.pk asc" )
+    ( contramap (\(queue, _, _, _, _) -> queue) (Encoders.param (Encoders.nonNullable Encoders.text))
+        <> contramap (\(_, app, _, _, _) -> app) (Encoders.param (Encoders.nullable Encoders.text))
+        <> contramap (\(_, _, version, _, _) -> version) (Encoders.param (Encoders.nonNullable Encoders.text))
+        <> contramap (\(_, _, _, held, _) -> held) (Encoders.param (Encoders.nonNullable (Encoders.foldableArray (Encoders.nonNullable Encoders.text))))
+        <> contramap (\(_, _, _, _, isLatest) -> isLatest) (Encoders.param (Encoders.nonNullable Encoders.bool))
+    )
+    (Decoders.rowList ((,) <$> Decoders.column (Decoders.nonNullable Decoders.text) <*> Decoders.column (Decoders.nonNullable Decoders.text)))
+
+-- | Which of a batch's partitions no peer is claiming: one advisory-lock
+-- pair per partition, passed by when a peer holds it. The queue id and the
+-- partition ids come from @partitionClaimQueueId@ and
+-- @partitionClaimLockId@, part of the on-database protocol every language
+-- shares. Mirrors the oracle's per-batch @PARTITION_LOCKS@ point.
+partitionSweepHeldStatement :: Statement.Statement ([Text], [Int32], Int32) [Text]
+partitionSweepHeldStatement =
+  Statement.preparable
+    "select p.pk from unnest($1::text[], $2::int4[]) as p(pk, lock_id) where pg_try_advisory_xact_lock($3, p.lock_id)"
+    ( contramap (\(pks, _, _) -> pks) (Encoders.param (Encoders.nonNullable (Encoders.foldableArray (Encoders.nonNullable Encoders.text))))
+        <> contramap (\(_, lockIds, _) -> lockIds) (Encoders.param (Encoders.nonNullable (Encoders.foldableArray (Encoders.nonNullable Encoders.int4))))
+        <> contramap (\(_, _, queueId) -> queueId) (Encoders.param (Encoders.nonNullable Encoders.int4))
+    )
+    (Decoders.rowList (Decoders.column (Decoders.nonNullable Decoders.text)))
+
 -- | Locks the sweep's candidates so a rival cannot take them.
-partitionSweepLockStatement :: Statement.Statement ([Text], Text, Text, Maybe Text, Bool) [Text]
+partitionSweepLockStatement :: Statement.Statement ([Text], [Text], Text, Text, Maybe Text, Bool) [Text]
 partitionSweepLockStatement =
   Statement.preparable
     ( "select workflow_uuid from dbos.workflow_status \
-      \where workflow_uuid = any($1::text[]) and status = 'ENQUEUED' \
-      \and queue_name = $2 and queue_partition_key is not null \
-      \and (application_version = $3 or ($5::bool and application_version is null)) \
-      \and ($4::text is null or application_name = $4 or application_name is null) \
+      \where (workflow_uuid, queue_partition_key) in (select * from unnest($1::text[], $2::text[])) and status = 'ENQUEUED' \
+      \and queue_name = $3 \
+      \and (application_version = $4 or ($6::bool and application_version is null)) \
+      \and ($5::text is null or application_name = $5 or application_name is null) \
       \for update skip locked" )
-    ( contramap (\(candidates, _, _, _, _) -> candidates) (Encoders.param (Encoders.nonNullable (Encoders.foldableArray (Encoders.nonNullable Encoders.text))))
-        <> contramap (\(_, queue, _, _, _) -> queue) (Encoders.param (Encoders.nonNullable Encoders.text))
-        <> contramap (\(_, _, version, _, _) -> version) (Encoders.param (Encoders.nonNullable Encoders.text))
-        <> contramap (\(_, _, _, app, _) -> app) (Encoders.param (Encoders.nullable Encoders.text))
-        <> contramap (\(_, _, _, _, isLatest) -> isLatest) (Encoders.param (Encoders.nonNullable Encoders.bool))
+    ( contramap (\(candidates, _, _, _, _, _) -> candidates) (Encoders.param (Encoders.nonNullable (Encoders.foldableArray (Encoders.nonNullable Encoders.text))))
+        <> contramap (\(_, keys, _, _, _, _) -> keys) (Encoders.param (Encoders.nonNullable (Encoders.foldableArray (Encoders.nonNullable Encoders.text))))
+        <> contramap (\(_, _, queue, _, _, _) -> queue) (Encoders.param (Encoders.nonNullable Encoders.text))
+        <> contramap (\(_, _, _, version, _, _) -> version) (Encoders.param (Encoders.nonNullable Encoders.text))
+        <> contramap (\(_, _, _, _, app, _) -> app) (Encoders.param (Encoders.nullable Encoders.text))
+        <> contramap (\(_, _, _, _, _, isLatest) -> isLatest) (Encoders.param (Encoders.nonNullable Encoders.bool))
     )
     (Decoders.rowList (Decoders.column (Decoders.nonNullable Decoders.text)))
 
 -- | Flips a partition sweep's locked candidates to pending. A sweep is never
 -- rate limited, so the flag is written false.
-partitionSweepFlipStatement :: Statement.Statement ([Text], Text, Text, Maybe Text, Text, Bool, Text) [Text]
+partitionSweepFlipStatement :: Statement.Statement ([Text], [Text], Text, Text, Maybe Text, Text, Bool, Text) [Text]
 partitionSweepFlipStatement =
   Statement.preparable
-    ( "update dbos.workflow_status set status = 'PENDING', executor_id = $5, \
-      \owner_xid = $7, \
-      \application_version = $3, started_at_epoch_ms = (extract(epoch from now()) * 1000)::bigint, \
+    ( "update dbos.workflow_status set status = 'PENDING', executor_id = $6, \
+      \owner_xid = $8, \
+      \application_version = $4, started_at_epoch_ms = (extract(epoch from now()) * 1000)::bigint, \
       \rate_limited = false, updated_at = (extract(epoch from now()) * 1000)::bigint, \
-      \application_name = coalesce(application_name, $4), \
+      \application_name = coalesce(application_name, $5), \
       \recovery_attempts = recovery_attempts + 1, \
       \workflow_deadline_epoch_ms = case when workflow_timeout_ms is not null \
       \and workflow_deadline_epoch_ms is null \
       \then " <> nowMsPlusSql "workflow_timeout_ms" <> " \
       \else workflow_deadline_epoch_ms end \
-      \where workflow_uuid = any($1::text[]) and status = 'ENQUEUED' \
-      \and queue_name = $2 and queue_partition_key is not null \
-      \and (application_version = $3 or ($6::bool and application_version is null)) \
-      \and ($4::text is null or application_name = $4 or application_name is null) \
+      \where (workflow_uuid, queue_partition_key) in (select * from unnest($1::text[], $2::text[])) and status = 'ENQUEUED' \
+      \and queue_name = $3 \
+      \and (application_version = $4 or ($7::bool and application_version is null)) \
+      \and ($5::text is null or application_name = $5 or application_name is null) \
       \returning workflow_uuid" )
-    ( contramap (\(candidates, _, _, _, _, _, _) -> candidates) (Encoders.param (Encoders.nonNullable (Encoders.foldableArray (Encoders.nonNullable Encoders.text))))
-        <> contramap (\(_, queue, _, _, _, _, _) -> queue) (Encoders.param (Encoders.nonNullable Encoders.text))
-        <> contramap (\(_, _, version, _, _, _, _) -> version) (Encoders.param (Encoders.nonNullable Encoders.text))
-        <> contramap (\(_, _, _, app, _, _, _) -> app) (Encoders.param (Encoders.nullable Encoders.text))
-        <> contramap (\(_, _, _, _, executor, _, _) -> executor) (Encoders.param (Encoders.nonNullable Encoders.text))
-        <> contramap (\(_, _, _, _, _, isLatest, _) -> isLatest) (Encoders.param (Encoders.nonNullable Encoders.bool))
-        <> contramap (\(_, _, _, _, _, _, owner) -> owner) (Encoders.param (Encoders.nonNullable Encoders.text))
+    ( contramap (\(candidates, _, _, _, _, _, _, _) -> candidates) (Encoders.param (Encoders.nonNullable (Encoders.foldableArray (Encoders.nonNullable Encoders.text))))
+        <> contramap (\(_, keys, _, _, _, _, _, _) -> keys) (Encoders.param (Encoders.nonNullable (Encoders.foldableArray (Encoders.nonNullable Encoders.text))))
+        <> contramap (\(_, _, queue, _, _, _, _, _) -> queue) (Encoders.param (Encoders.nonNullable Encoders.text))
+        <> contramap (\(_, _, _, version, _, _, _, _) -> version) (Encoders.param (Encoders.nonNullable Encoders.text))
+        <> contramap (\(_, _, _, _, app, _, _, _) -> app) (Encoders.param (Encoders.nullable Encoders.text))
+        <> contramap (\(_, _, _, _, _, executor, _, _) -> executor) (Encoders.param (Encoders.nonNullable Encoders.text))
+        <> contramap (\(_, _, _, _, _, _, isLatest, _) -> isLatest) (Encoders.param (Encoders.nonNullable Encoders.bool))
+        <> contramap (\(_, _, _, _, _, _, _, owner) -> owner) (Encoders.param (Encoders.nonNullable Encoders.text))
     )
     (Decoders.rowList (Decoders.column (Decoders.nonNullable Decoders.text)))
 

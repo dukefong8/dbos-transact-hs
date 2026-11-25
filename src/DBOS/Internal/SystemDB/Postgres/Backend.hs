@@ -84,6 +84,11 @@ module DBOS.Internal.SystemDB.Postgres.Backend
     classifyUsageError,
     isUniqueViolation,
     isForeignKeyViolation,
+    Dialect (..),
+    parseDialect,
+    queueClaimLockKey,
+    partitionClaimQueueId,
+    partitionClaimLockId,
   )
 where
 
@@ -97,7 +102,8 @@ import Data.List qualified as List
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text qualified as Text
-import Data.Text.Encoding (decodeUtf8)
+import Data.Digest.Pure.SHA (bytestringDigest, sha256)
+import Data.Text.Encoding (decodeUtf8, encodeUtf8)
 import Data.UUID qualified as UUID
 import Data.UUID.V4 qualified as UUID.V4
 import DBOS.Internal.SystemDB.Class (SystemDB (..))
@@ -106,7 +112,7 @@ import DBOS.Internal.SystemDB.Notify (Registry, Subscription, eventKey, eventsCh
 import DBOS.Internal.SystemDB.Postgres.Notifier (Notifier, enable, notifierNew, run, signal, stop)
 import DBOS.Internal.SystemDB.Postgres.Statements qualified as Statements
 import DBOS.Internal.SystemDB.Retry (RetryPolicy (..), SysdbEvent (..), defaultRetryPolicy, uuidEntropy, withRetry, withoutConflictReplay)
-import DBOS.Internal.SystemDB.Types (ApplicationRowCounts (..), ApplicationVersion (..), AppScope (..), AttributeUpdate (..), AwaitedOutcome (..), Debounce (..), DebounceHolder (..), DebounceRequest (..), Dequeued (..), DequeueStop (..), Duration, EncodedValue (..), EventRecord (..), ExecutorId (..), Fork (..), ForkOptions (..), ForkPoint (..), GetEventCaller (..), IdleTransactionTimeout (..), MessageUUID (..), NewQueue (..), NewSchedule (..), NewWorkflow (..), NotificationRecord (..), NotificationRow (..), OnExistingQueue (..), Outcome (..), OutcomeWrite (..), PollingConcurrency (PollingDefault, PollingUnlimited), QueueName (..), InitWorkflowCaller (..), WorkflowIdReusePolicy (..), QueueRecord (..), UpsertedQueue (..), UpdatedQueue (..), RateLimit (..), RenameBatching (..), RenameFrom, ScheduleFilter (..), ScheduleRecord (..), ScheduleStatus (..), ScheduleUpdate (..), EncodedSendMessage (..), Serialization (..), SerializedWorkflowValue (..), StepRecord (..), StepTiming (..), StreamRead (..), StreamRecord (..), SysRewindOptions (..), Timestamp (..), Topic (..), VersionInfo (..), WorkflowDelay (..), WorkflowFilter (..), WorkflowId (..), WorkflowInitResult (..), WakeTime (..), QualifiedWorkflowName, qualifiedName, qualifiedClassName, qualifiedConfigName, WorkflowOwner (..), DeleteCaller (..), StepCaller (..), WorkflowRecord (..), WorkflowStatus (..), WrittenBy (..), pollingAtMost, pollingPermits, addTimeout, applyQueueUpdate, changeIsLeave, changeSet, closeStreamStepName, createScheduleStepName, debounceStepName, debounceValidate, deleteScheduleStepName, deleteStepName, dequeueSweepCap, durationAsMillis, durationSeconds, DatabaseTime (..), durationFromMs, durationFromSecs, durationSince, durationToMs, forkOptionsValidate, forkProblems, forkValidate, getEventStepName, getScheduleStepName, idleTimeoutMillis, idleTimeoutParameter, idleTimeoutValidate, initialStatus, internalQueueName, isQueueUpdateEmpty, isScheduleUpdateEmpty, isStreamClosed, listSchedulesStepName, messageUUIDForSend, nullTopicSentinel, outcomeColumns, outcomeStatus, parseScheduleStatus, parseWorkflowStatus, pauseScheduleStepName, portableJsonSerialization, forkStepName, cancelStepName, recvStepName, renameFromApplication, resumeStepName, renderApplicationName, resumeScheduleStepName, rewindStepName, scheduleStatusText, secondsDuration, sendBulkStepName, sendStepName, setEventStepName, sleepStepName, streamClosedSentinel, sysRewindValidate, timestampFromEpochMs, timestampFromIso8601, timestampNow, timestampToEpochMs, timestampToIso8601, updateScheduleStepName, upsertScheduleStepName, urlSetsIdleTimeout, databaseTimeNow, validateAttributeUpdate, validateAttributes, validateNewWorkflow, refuseSelfTarget, validateSendKeys, workflowStatusText, writeStreamStepName, databaseTimeRead, saturateTimeout, wakeArrives, wakeRemaining)
+import DBOS.Internal.SystemDB.Types (ApplicationRowCounts (..), ApplicationVersion (..), AppScope (..), AttributeUpdate (..), AwaitedOutcome (..), Debounce (..), DebounceHolder (..), DebounceRequest (..), Dequeued (..), DequeueStop (..), Duration, EncodedValue (..), EventRecord (..), ExecutorId (..), Fork (..), ForkOptions (..), ForkPoint (..), GetEventCaller (..), IdleTransactionTimeout (..), MessageUUID (..), NewQueue (..), NewSchedule (..), NewWorkflow (..), NotificationRecord (..), NotificationRow (..), OnExistingQueue (..), Outcome (..), OutcomeWrite (..), PollingConcurrency (PollingDefault, PollingUnlimited), QueueName (..), InitWorkflowCaller (..), WorkflowIdReusePolicy (..), QueueRecord (..), UpsertedQueue (..), UpdatedQueue (..), RateLimit (..), RenameBatching (..), RenameFrom, ScheduleFilter (..), ScheduleRecord (..), ScheduleStatus (..), ScheduleUpdate (..), EncodedSendMessage (..), Serialization (..), SerializedWorkflowValue (..), StepRecord (..), StepTiming (..), StreamRead (..), StreamRecord (..), SysRewindOptions (..), Timestamp (..), Topic (..), VersionInfo (..), WorkflowDelay (..), WorkflowFilter (..), WorkflowId (..), WorkflowInitResult (..), WakeTime (..), QualifiedWorkflowName, qualifiedName, qualifiedClassName, qualifiedConfigName, WorkflowOwner (..), DeleteCaller (..), StepCaller (..), WorkflowRecord (..), WorkflowStatus (..), WrittenBy (..), pollingAtMost, pollingPermits, addTimeout, applyQueueUpdate, changeIsLeave, changeSet, closeStreamStepName, createScheduleStepName, debounceStepName, debounceValidate, deleteScheduleStepName, deleteStepName, dequeueSweepCap, partitionSweepBatchSize, durationAsMillis, durationSeconds, DatabaseTime (..), durationFromMs, durationFromSecs, durationSince, durationToMs, forkOptionsValidate, forkProblems, forkValidate, getEventStepName, getScheduleStepName, idleTimeoutMillis, idleTimeoutParameter, idleTimeoutValidate, initialStatus, internalQueueName, isQueueUpdateEmpty, isScheduleUpdateEmpty, isStreamClosed, listSchedulesStepName, messageUUIDForSend, nullTopicSentinel, outcomeColumns, outcomeStatus, parseScheduleStatus, parseWorkflowStatus, pauseScheduleStepName, portableJsonSerialization, forkStepName, cancelStepName, recvStepName, renameFromApplication, resumeStepName, renderApplicationName, resumeScheduleStepName, rewindStepName, scheduleStatusText, secondsDuration, sendBulkStepName, sendStepName, setEventStepName, sleepStepName, streamClosedSentinel, sysRewindValidate, timestampFromEpochMs, timestampFromIso8601, timestampNow, timestampToEpochMs, timestampToIso8601, updateScheduleStepName, upsertScheduleStepName, urlSetsIdleTimeout, databaseTimeNow, validateAttributeUpdate, validateAttributes, validateNewWorkflow, refuseSelfTarget, validateSendKeys, workflowStatusText, writeStreamStepName, databaseTimeRead, saturateTimeout, wakeArrives, wakeRemaining)
 import DBOS.Internal.SystemDB.Types qualified as Types
 import DBOS.Internal.Transact.Logger (SomeTracer, runTracer)
 import DBOS.Internal.Transact.Serialization (codecErrorText, decodeWorkflowValue, encodeWorkflowValue)
@@ -1048,7 +1054,12 @@ data PostgresSystemDB = PostgresSystemDB
     -- over a shared pool owns its own flag, so closing one handle does not
     -- close a peer's.
     psdbClosed          :: StrictTVar IO Bool,
-    psdbLog             :: SomeTracer IO
+    psdbLog             :: SomeTracer IO,
+    -- | The server's dialect, asked once and kept: claims and sweeps take
+    -- advisory locks on Postgres and run at SERIALIZABLE on CockroachDB,
+    -- which grants every advisory lock. Mirrors the oracle handle's cached
+    -- @dialect@. 'Nothing' until the first claim asks.
+    psdbDialect         :: StrictMVar IO (Maybe Dialect)
   }
 
 -- | Builds a handle around a live pool. Mirrors Rust @from_pool@: the pool
@@ -1063,6 +1074,7 @@ fromPool pool poolSize settings tracer = do
   notifier <- notifierNew pool registry settings.settingsNotificationCoalesce tracer
   taskVar <- newMVar Nothing
   closed <- newTVarIO False
+  dialect <- newMVar Nothing
   pure
     PostgresSystemDB
       { psdbPool = pool,
@@ -1074,7 +1086,8 @@ fromPool pool poolSize settings tracer = do
         psdbNotifier = notifier,
         psdbNotifierTask = taskVar,
         psdbClosed = closed,
-        psdbLog = tracer
+        psdbLog = tracer,
+        psdbDialect = dialect
       }
 
 -- | Connects and verifies the schema is at the migration ceiling (125).
@@ -1222,6 +1235,52 @@ runSession env operation session = do
         Left usage  -> Left (classifyUsageError usage)
         Right value -> Right value
 
+-- | Which database server this handle talks to. Asked once with @SELECT
+-- version()@ and kept: the claim and sweep lock protocols differ by
+-- dialect. Mirrors the oracle's @Dialect@.
+data Dialect
+  = PostgresDialect
+  | CockroachDialect
+  deriving stock (Eq, Show)
+
+-- | Read the server off its version string, as the oracle's
+-- @detect_dialect@ does: anything reporting CockroachDB is CockroachDB.
+parseDialect :: Text -> Dialect
+parseDialect version
+  | "cockroachdb" `Text.isInfixOf` Text.toLower version = CockroachDialect
+  | otherwise = PostgresDialect
+
+-- | The server's @version()@, spelled as a typed session like the other
+-- single-value reads.
+detectDialectSession :: Session (Maybe Text)
+detectDialectSession = sqlQueryTypedSession [typedSql|
+    select version()
+  |]
+
+-- | The handle's dialect, asking the server once and keeping the answer: a
+-- handle built by 'fromPool' does no I/O, so its first claim asks. A claim
+-- retries a failed ask like any statement, through 'runSession'. Mirrors
+-- the oracle's cached @dialect@.
+detectDialect :: PostgresSystemDB -> IO (Either Error Dialect)
+detectDialect env = do
+  cached <- readMVar env.psdbDialect
+  case cached of
+    Just dialect -> pure (Right dialect)
+    Nothing -> do
+      result <- runSession env "detect_dialect" detectDialectSession
+      case result of
+        Left err -> pure (Left err)
+        Right version -> do
+          let dialect = parseDialect (fromMaybe "" version)
+          _ <- swapMVar env.psdbDialect (Just dialect)
+          pure (Right dialect)
+
+-- | Whether claims take advisory locks: everywhere but CockroachDB, which
+-- grants every advisory lock, so there a claim takes none and runs at
+-- SERIALIZABLE instead. Mirrors @claims_take_locks@.
+claimsTakeLocks :: PostgresSystemDB -> IO (Either Error Bool)
+claimsTakeLocks env = fmap (== PostgresDialect) <$> detectDialect env
+
 -- | Whether a failure is a primary-key or unique-index collision.
 -- @23505 unique_violation@: for streams another writer claimed the offset
 -- this one computed — contention, not an error. Mirrors Rust
@@ -1319,7 +1378,7 @@ listParams env workflowFilter =
       listNames = workflowFilter.workflowFilterNames,
       listClassNames = workflowFilter.workflowFilterClassNames,
       listConfigNames = workflowFilter.workflowFilterConfigNames,
-      listStatuses = workflowStatusText <$> workflowFilter.workflowFilterStatus,
+      listStatuses = liveStatuses workflowFilter.workflowFilterQueuesOnly (workflowStatusText <$> workflowFilter.workflowFilterStatus),
       listApplicationVersions = workflowFilter.workflowFilterAppVersions,
       listExecutorIds = workflowFilter.workflowFilterExecutorIds,
       listAuthenticatedUsers = workflowFilter.workflowFilterAuthenticatedUsers,
@@ -1357,6 +1416,15 @@ listParams env workflowFilter =
         Unset
           | idKeyed -> (Nothing, Nothing)
           | otherwise -> (Nothing, env.psdbAppName)
+    liveStatuses queuesOnly statuses
+      | queuesOnly && null statuses =
+          -- A queue listing with no status is the queue's live work, not every row that ever
+          -- went through one: a finished or cancelled workflow keeps its queue name.
+          [ workflowStatusText Types.Enqueued
+          , workflowStatusText Types.Pending
+          , workflowStatusText Types.Delayed
+          ]
+      | otherwise = statuses
 
 -- | Appends @%@ and escapes the caller's wildcards, so a prefix is matched
 -- literally. Mirrors the oracle's escaping: backslash first, then @%@ and
@@ -1964,7 +2032,7 @@ notificationRecordFromRaw :: Statements.NotificationRecordRaw -> NotificationRec
 notificationRecordFromRaw raw =
   NotificationRecord
     { notificationRecordMessageUuid = raw.notificationRawMessageUuid,
-      notificationRecordTopic = raw.notificationRawTopic,
+      notificationRecordTopic = raw.notificationRawTopic >>= (\topic -> if topic == Types.nullTopicSentinel then Nothing else Just topic),
       notificationRecordMessage = raw.notificationRawMessage,
       notificationRecordSerialization = raw.notificationRawSerialization,
       notificationRecordCreatedAt = timestampFromEpochMs raw.notificationRawCreatedAt,
@@ -2490,17 +2558,18 @@ runForkTx env sources forkedIds steps options =
   case forkTimeoutMs options.forkOptionsTimeout of
     Left err -> pure (Left err)
     Right timeoutMs -> do
-      let queue = fromMaybe (unwrapQueueName internalQueueName) options.forkOptionsQueueName
+      let QueueName internal = internalQueueName
           params =
             Statements.ForkParams
               { forkSources = sources,
                 forkIds = forkedIds,
                 forkSteps = steps,
                 forkAppVersion = options.forkOptionsAppVersion,
-                forkQueue = queue,
+                forkQueue = options.forkOptionsQueueName,
                 forkPartitionKey = options.forkOptionsQueuePartitionKey,
                 forkTimeoutMs = timeoutMs,
                 forkAppName = env.psdbAppName,
+                forkInternalQueue = internal,
                 forkReplaceFrom = map fst options.forkOptionsReplacementChildren,
                 forkReplaceTo = map snd options.forkOptionsReplacementChildren,
                 forkCopiesAnything = any (> 0) steps
@@ -2510,7 +2579,6 @@ runForkTx env sources forkedIds steps options =
         Just sourcesMissing -> Tx.condemn >> pure (Left (NonExistentWorkflow {workflowIds = sourcesMissing}))
         Nothing             -> pure (Right (map Types.WorkflowId forkedIds))
   where
-    unwrapQueueName (QueueName name) = name
     forkTimeoutMs Nothing = Right Nothing
     forkTimeoutMs (Just duration) = Just <$> durationToMs "timeout" duration
 
@@ -2870,8 +2938,8 @@ withPollingPermit env = bracket_ acquire release
 -- 'runSession' to it.
 -- | The resume transaction body: existence read, then the guarded update
 -- that clears the parked state. Mirrors the oracle's @resume_workflows@.
-resumeWorkflowsTx :: [Text] -> Maybe Text -> Maybe Text -> Tx.Transaction (Either Error [Text])
-resumeWorkflowsTx ids queue fromWorkflow = do
+resumeWorkflowsTx :: [Text] -> Types.ResumeOptions -> Maybe Text -> Tx.Transaction (Either Error [Text])
+resumeWorkflowsTx ids options fromWorkflow = do
   -- The self-target refusal sits inside the transaction body so a
   -- recordable refusal is checkpointed under the caller, as the oracle's
   -- @run_transactional_step@ records a failed work. A workflow cannot
@@ -2886,11 +2954,15 @@ resumeWorkflowsTx ids queue fromWorkflow = do
       let missing = [widText | widText <- ids, widText `notElem` present]
       if not (null missing)
         then Tx.condemn >> pure (Left (NonExistentWorkflow {workflowIds = missing}))
-        else do
-          -- The oracle defaults a nameless resume onto the internal queue;
-          -- a NULL queue_name would leave the row unclaimed.
-          resumed <- Tx.statement (ids, queue <|> Just (unwrapQueueName internalQueueName)) Statements.resumeWorkflowsStatement
-          pure (Right resumed)
+        else case Types.resumeOptionProblems options of
+          Just (field, detail) -> Tx.condemn >> pure (Left (invalidInput field detail))
+          Nothing -> do
+            -- A nameless resume keeps the row's own queue, falling back to the
+            -- internal queue only when the row names none, as the oracle's
+            -- COALESCE($2, NULLIF(queue_name, ''), $4) does. The partition key
+            -- keeps the row's own when unset.
+            resumed <- Tx.statement (ids, options.resumeQueueName, options.resumeQueuePartitionKey, unwrapQueueName internalQueueName) Statements.resumeWorkflowsStatement
+            pure (Right resumed)
       where
         unwrapQueueName (QueueName name) = name
 
@@ -2934,6 +3006,143 @@ cancelWorkflowsTx roots cancelChildren fromWorkflow = do
               | p `elem` named -> pure p
               | p `notElem` visited -> go (p : visited) p
             _ -> pure (Text.intercalate ", " named)
+
+-- | A JSON string literal as @serde_json@ writes it, which the lock-name
+-- formula needs byte for byte: @\"@ and @\\@ escape, the C0 controls take
+-- the short forms @\b \f \n \r \t@ and @\u00xx@ (lowercase) for the rest,
+-- and 0x7f, U+2028 and everything else ride through as UTF-8. Aeson spells
+-- @\b@ and @\f@ long, so it cannot stand in here. Mirrors the escaping
+-- half of the oracle's @lock_name@.
+jsonStringLiteral :: Text -> Text
+jsonStringLiteral = Text.concatMap escape
+  where
+    escape '"'  = "\\\""
+    escape '\\' = "\\\\"
+    escape '\b' = "\\b"
+    escape '\f' = "\\f"
+    escape '\n' = "\\n"
+    escape '\r' = "\\r"
+    escape '\t' = "\\t"
+    escape c
+      | c < '\x20' =
+          let n = fromEnum c
+              -- n < 32 here, so both nybbles index the table.
+              hex = "0123456789abcdef" :: String
+           in "\\u00" <> Text.pack [hex !! (n `div` 16), hex !! (n `mod` 16)]
+      | otherwise = Text.singleton c
+
+-- | The compact JSON name of a lock's scope: the parts as string literals
+-- or @null@, comma-joined in brackets. Every SDK hashes the same bytes,
+-- so lockers in every language exclude each other. Mirrors the oracle's
+-- @lock_name@.
+lockName :: [Maybe Text] -> Text
+lockName parts =
+  "[" <> Text.intercalate "," (map part parts) <> "]"
+  where
+    part = maybe "null" (\text -> "\"" <> jsonStringLiteral text <> "\"")
+
+-- | The compact JSON name of a claim lock's scope.
+claimLockName :: Text -> Text -> Maybe Text -> Text
+claimLockName schema queue partition =
+  lockName [Just "dbos.queue_claim", Just schema, Just queue, partition]
+
+-- | The advisory-lock key for a claim spending a shared budget: the first
+-- eight bytes of the SHA-256 of the lock name's UTF-8 bytes, read
+-- big-endian signed. Pins the oracle's golden values, so a claimer in any
+-- language takes the same lock. Mirrors @queue_claim_lock_key@.
+queueClaimLockKey :: Text -> Text -> Maybe Text -> Int64
+queueClaimLockKey schema queue partition =
+  fromInteger (LBS.foldl' (\acc w -> acc * 256 + toInteger w) 0 (LBS.take 8 (bytestringDigest (sha256 (LBS.fromStrict (encodeUtf8 (claimLockName schema queue partition)))))))
+
+-- | The queue half of a sweep batch's advisory-lock pair: bytes 4 through 7
+-- of the SHA-256 of the partition-claim name, read big-endian signed.
+-- Mirrors @partition_claim_queue_id@.
+partitionClaimQueueId :: Text -> Text -> Int32
+partitionClaimQueueId schema queue =
+  fromInteger (LBS.foldl' (\acc w -> acc * 256 + toInteger w) 0 (LBS.take 4 (LBS.drop 4 (bytestringDigest (sha256 (LBS.fromStrict (encodeUtf8 (lockName [Just "dbos.partition_claim", Just schema, Just queue]))))))))
+
+-- | The partition half of a sweep batch's advisory-lock pair: the first four
+-- bytes of the SHA-256 of the partition key's UTF-8 bytes, read big-endian
+-- signed. Mirrors @partition_claim_lock_id@.
+partitionClaimLockId :: Text -> Int32
+partitionClaimLockId partition =
+  fromInteger (LBS.foldl' (\acc w -> acc * 256 + toInteger w) 0 (LBS.take 4 (bytestringDigest (sha256 (LBS.fromStrict (encodeUtf8 partition))))))
+
+-- | One short transaction per batch of the sweep's partitions, each batch
+-- holding at most a batch's advisory locks, and only while it claims that
+-- batch: a peer's sweep waits for none of them, it passes them by. A batch
+-- takes its partitions' pair locks, passes by any a peer holds, picks the
+-- heads of the rest again under the locks, and claims them. A batch that
+-- fails after earlier batches committed ends the sweep, which returns the
+-- committed claims so they are dispatched; a failure before anything
+-- committed is returned as before. Later batches do not retry connection
+-- failures: those claims reach dispatch only when the sweep returns, so the
+-- sweep stops and returns them instead. Mirrors the oracle's batched sweep.
+sweepPartitionBatches
+  :: PostgresSystemDB
+  -> Text
+  -> Maybe Text
+  -> Text
+  -> Text
+  -> Text
+  -> Bool
+  -> Bool
+  -> Int32
+  -> [[Text]]
+  -> [Text]
+  -> IO (Either Error [Text])
+sweepPartitionBatches env queueName app applicationVersion executorId ownerToken isLatest takeLocks queueId batches acc =
+  case batches of
+    [] -> pure (Right acc)
+    batch : rest -> do
+      let lockIds = map partitionClaimLockId batch
+          baseRetry = withoutConflictReplay env.psdbRetry
+          retry
+            | null acc = baseRetry
+            | otherwise = baseRetry {retryPolicyRetryConnectionErrors = False}
+          -- Pinned, never the server's default: under the locks, read
+          -- committed is what lets the heads picked again see what the
+          -- locks' previous holders committed. Without locks
+          -- (CockroachDB, which grants every advisory lock), serializable
+          -- is the whole of the protection. Mirrors the oracle's batch
+          -- isolation pin.
+          batchIsolation
+            | takeLocks = TxSessions.ReadCommitted
+            | otherwise = TxSessions.Serializable
+      batchResult <- runTransactionAtWith env retry batchIsolation "start_queued_partitioned_workflows" $ do
+        held <-
+          if takeLocks
+            then Tx.statement (batch, lockIds, queueId) Statements.partitionSweepHeldStatement
+            else pure batch
+        if null held
+          then pure []
+          else do
+            candidates <- Tx.statement (queueName, app, applicationVersion, held, isLatest) Statements.partitionSweepHeadsStatement
+            if null candidates
+              then pure []
+              else do
+                let (candidateIds, candidateKeys) = unzip candidates
+                locked <- Tx.statement (candidateIds, candidateKeys, queueName, applicationVersion, app, isLatest) Statements.partitionSweepLockStatement
+                let claiming = filter (`elem` locked) candidateIds
+                    claimingKeys = [key | (cid, key) <- candidates, cid `elem` locked]
+                if null claiming
+                  then pure []
+                  else do
+                    flipped <- Tx.statement (claiming, claimingKeys, queueName, applicationVersion, app, executorId, isLatest, ownerToken) Statements.partitionSweepFlipStatement
+                    pure (filter (`elem` flipped) claiming)
+      case batchResult of
+        Left err
+          | null acc -> pure (Left err)
+          | otherwise -> pure (Right acc)
+        Right ids -> sweepPartitionBatches env queueName app applicationVersion executorId ownerToken isLatest takeLocks queueId rest (acc ++ ids)
+
+-- | Split a list into chunks of at most the given size, preserving order.
+-- A non-positive size claims nothing rather than looping.
+chunksOf :: Int -> [a] -> [[a]]
+chunksOf _ [] = []
+chunksOf n xs
+  | n <= 0 = []
+  | otherwise = take n xs : chunksOf n (drop n xs)
 
 instance SystemDB PostgresSystemDB IO where
   databaseTime env =
@@ -3232,7 +3441,7 @@ instance SystemDB PostgresSystemDB IO where
     where
       ids = map unwrap workflowIds
       unwrap (Types.WorkflowId widText) = widText
-  resumeWorkflows env workflowIds queue caller fromWorkflow
+  resumeWorkflows env workflowIds options caller fromWorkflow
     | null workflowIds && isNothing caller = pure (Right [])
     | otherwise = do
         startedAt <- timestampNow
@@ -3242,10 +3451,10 @@ instance SystemDB PostgresSystemDB IO where
           -- resume without its checkpoint. A recordable refusal is recorded
           -- by 'runCallerStep'. Mirrors the oracle's @run_transactional_step@.
           Just c -> do
-            result <- runCallerStep env resumeStepName c startedAt (resumeWorkflowsTx ids queue fromWorkflow)
+            result <- runCallerStep env resumeStepName c startedAt (resumeWorkflowsTx ids options fromWorkflow)
             pure (fmap (map Types.WorkflowId) result)
           Nothing -> do
-            outcome <- runTransaction env "resume_workflows" (resumeWorkflowsTx ids queue fromWorkflow)
+            outcome <- runTransaction env "resume_workflows" (resumeWorkflowsTx ids options fromWorkflow)
             pure $ case outcome of
               Left err -> Left err
               Right (Left err) -> Left err
@@ -3377,14 +3586,15 @@ instance SystemDB PostgresSystemDB IO where
       Left err -> pure (Left err)
       Right () -> do
         timing <- StepTiming <$> timestampNow <*> timestampNow
-        let QueueName queue = fromMaybe internalQueueName (QueueName <$> sysOpts.sysRewindQueueName)
+        let QueueName internal = internalQueueName
             params =
               Statements.RewindParams
                 { rewindWorkflowId = widText,
                   rewindStartStep = cut,
-                  rewindQueueName = queue,
+                  rewindQueueName = sysOpts.sysRewindQueueName,
                   rewindPartitionKey = sysOpts.sysRewindQueuePartitionKey,
                   rewindAppVersion = sysOpts.sysRewindAppVersion,
+                  rewindInternalQueue = internal,
                   rewindCaller = caller,
                   rewindStartedAt = timestampToEpochMs timing.stepTimingStartedAt,
                   rewindCompletedAt = timestampToEpochMs timing.stepTimingCompletedAt,
@@ -3956,12 +4166,7 @@ instance SystemDB PostgresSystemDB IO where
                 || isJust queue.queueRecordPartitionConcurrency
                 || isJust queue.queueRecordRateLimit
                 || isJust queue.queueRecordPartitionRateLimit
-            hasWriteSkew = isJust partitionKey && (isJust queue.queueRecordConcurrency || isJust queue.queueRecordRateLimit)
             rateLimited = isJust queue.queueRecordRateLimit || isJust queue.queueRecordPartitionRateLimit
-            isolation
-              | not hasSharedBudget = TxSessions.ReadCommitted
-              | hasWriteSkew = TxSessions.Serializable
-              | otherwise = TxSessions.RepeatableRead
             narrow current available = Just (maybe available (min available) current)
             -- Worker concurrency first, because it costs no query. Each
             -- limit below is checked against zero as soon as it narrows
@@ -3972,66 +4177,98 @@ instance SystemDB PostgresSystemDB IO where
             workerBudgetNow = case queue.queueRecordWorkerConcurrency of
               Nothing  -> Nothing
               Just cap -> Just (max 0 (fromIntegral cap - localRunning))
-        result <- runTransactionAtWith env (withoutConflictReplay env.psdbRetry) isolation "start_queued_workflows" $ do
-          case workerBudgetNow of
-            Just 0 -> stopped DequeueStopWorkerConcurrency
+            partitionWorkerBudgetNow =
+              foldr
+                (\available current -> narrow current available)
+                workerBudgetNow
+                [max 0 (fromIntegral cap - partitionLocalRunning) | Just cap <- [queue.queueRecordPartitionWorkerConcurrency], isJust partitionKey]
+        -- Worker limits cost no query and hold no lock, so a full worker
+        -- never opens a transaction a peer could use. Mirrors the oracle's
+        -- pre-transaction worker checks.
+        case workerBudgetNow of
+          Just 0 -> pure (Right (Dequeued [] (Just DequeueStopWorkerConcurrency)))
+          _ -> case partitionWorkerBudgetNow of
+            Just 0 -> pure (Right (Dequeued [] (Just DequeueStopPartitionWorkerConcurrency)))
             _ -> do
-              let partitionWorkerBudgetNow =
-                    foldr
-                      (\available current -> narrow current available)
-                      workerBudgetNow
-                      [max 0 (fromIntegral cap - partitionLocalRunning) | Just cap <- [queue.queueRecordPartitionWorkerConcurrency], isJust partitionKey]
-              case partitionWorkerBudgetNow of
-                Just 0 -> stopped DequeueStopPartitionWorkerConcurrency
-                _ -> do
-                  afterRate <- case queue.queueRecordRateLimit of
-                    Nothing -> pure partitionWorkerBudgetNow
-                    Just rateLimit -> do
-                      recent <- Tx.statement (app, queueName, periodMillis rateLimit.rateLimitPeriod) Statements.dequeueRateLimitCountStatement
-                      pure (narrow partitionWorkerBudgetNow (max 0 (fromIntegral rateLimit.rateLimitLimit - recent)))
-                  case afterRate of
-                    Just 0 -> stopped DequeueStopRateLimit
-                    _ -> do
-                      afterPartitionRate <- case (queue.queueRecordPartitionRateLimit, partitionKey) of
-                        (Just rateLimit, Just key) -> do
-                          recent <- Tx.statement (app, key, queueName, periodMillis rateLimit.rateLimitPeriod) Statements.dequeuePartitionRateLimitCountStatement
-                          pure (narrow afterRate (max 0 (fromIntegral rateLimit.rateLimitLimit - recent)))
-                        _ -> pure afterRate
-                      case afterPartitionRate of
-                        Just 0 -> stopped DequeueStopPartitionRateLimit
-                        _ -> do
-                          afterConcurrency <- case queue.queueRecordConcurrency of
-                            Nothing -> pure afterPartitionRate
-                            Just cap -> do
-                              running <- Tx.statement (app, queueName) Statements.dequeueConcurrencyCountStatement
-                              pure (narrow afterPartitionRate (max 0 (fromIntegral cap - running)))
-                          case afterConcurrency of
-                            Just 0 -> stopped DequeueStopConcurrency
-                            _ -> do
-                              afterPartitionConcurrency <- case (queue.queueRecordPartitionConcurrency, partitionKey) of
-                                (Just cap, Just key) -> do
-                                  running <- Tx.statement (app, key, queueName) Statements.dequeuePartitionConcurrencyCountStatement
-                                  pure (narrow afterConcurrency (max 0 (fromIntegral cap - running)))
-                                _ -> pure afterConcurrency
-                              case afterPartitionConcurrency of
-                                Just 0 -> stopped DequeueStopPartitionConcurrency
-                                _ -> do
-                                  latest <- Statements.latestVersionNameTx app
-                                  let isLatest = maybe True (== applicationVersion) latest
-                                      candidatesStatement =
-                                        if hasSharedBudget
-                                          then Statements.dequeueCandidatesNowaitStatement
-                                          else Statements.dequeueCandidatesSkipLockedStatement
-                                  candidates <-
-                                    Tx.statement
-                                      (app, partitionKey, applicationVersion, queueName, isLatest, afterPartitionConcurrency)
-                                      candidatesStatement
-                                  if null candidates
-                                    then pure (Dequeued [] Nothing)
-                                    else do
-                                      flipped <- Tx.statement (app, executorId, applicationVersion, rateLimited, candidates, ownerToken) Statements.dequeueClaimStatement
-                                      pure (Dequeued (map WorkflowId (filter (`elem` flipped) candidates)) Nothing)
-        pure result
+              takeLocks <- if hasSharedBudget then claimsTakeLocks env else pure (Right True)
+              case takeLocks of
+                Left err -> pure (Left err)
+                Right takeLocks -> do
+                  -- The lock scope is the partition, or the whole queue when the
+                  -- queue also carries a queue-wide concurrency or rate limit: two
+                  -- claimers whose candidates differ pick different heads and lock
+                  -- different rows, so nothing makes their claims collide. The
+                  -- schema is fixed (ADR-0010), never rendered. CockroachDB
+                  -- takes no locks and runs at SERIALIZABLE instead, since it
+                  -- grants every advisory lock. Mirrors the oracle's claim
+                  -- scope and @queue_claim_lock_key@.
+                  let claimLock
+                        | not hasSharedBudget = Nothing
+                        | not takeLocks = Nothing
+                        | otherwise = case partitionKey of
+                            Just key
+                              | isNothing queue.queueRecordConcurrency && isNothing queue.queueRecordRateLimit ->
+                                  Just (queueClaimLockKey "dbos" queueName (Just key), DequeueStopPartitionClaimLock)
+                            _ -> Just (queueClaimLockKey "dbos" queueName Nothing, DequeueStopClaimLock)
+                      claimIsolation
+                        | isJust claimLock = TxSessions.ReadCommitted
+                        | hasSharedBudget = TxSessions.Serializable
+                        | otherwise = TxSessions.ReadCommitted
+                  result <- runTransactionAtWith env (withoutConflictReplay env.psdbRetry) claimIsolation "start_queued_workflows" $ do
+                    held <- case claimLock of
+                      Just (key, _) -> Tx.statement key Statements.tryClaimLockStatement
+                      Nothing -> pure True
+                    case (held, claimLock) of
+                      (False, Just (_, stop)) -> stopped stop
+                      _ -> do
+                        afterRate <- case queue.queueRecordRateLimit of
+                          Nothing -> pure partitionWorkerBudgetNow
+                          Just rateLimit -> do
+                            recent <- Tx.statement (app, queueName, periodMillis rateLimit.rateLimitPeriod) Statements.dequeueRateLimitCountStatement
+                            pure (narrow partitionWorkerBudgetNow (max 0 (fromIntegral rateLimit.rateLimitLimit - recent)))
+                        case afterRate of
+                          Just 0 -> stopped DequeueStopRateLimit
+                          _ -> do
+                            afterPartitionRate <- case (queue.queueRecordPartitionRateLimit, partitionKey) of
+                              (Just rateLimit, Just key) -> do
+                                recent <- Tx.statement (app, key, queueName, periodMillis rateLimit.rateLimitPeriod) Statements.dequeuePartitionRateLimitCountStatement
+                                pure (narrow afterRate (max 0 (fromIntegral rateLimit.rateLimitLimit - recent)))
+                              _ -> pure afterRate
+                            case afterPartitionRate of
+                              Just 0 -> stopped DequeueStopPartitionRateLimit
+                              _ -> do
+                                afterConcurrency <- case queue.queueRecordConcurrency of
+                                  Nothing -> pure afterPartitionRate
+                                  Just cap -> do
+                                    running <- Tx.statement (app, queueName) Statements.dequeueConcurrencyCountStatement
+                                    pure (narrow afterPartitionRate (max 0 (fromIntegral cap - running)))
+                                case afterConcurrency of
+                                  Just 0 -> stopped DequeueStopConcurrency
+                                  _ -> do
+                                    afterPartitionConcurrency <- case (queue.queueRecordPartitionConcurrency, partitionKey) of
+                                      (Just cap, Just key) -> do
+                                        running <- Tx.statement (app, key, queueName) Statements.dequeuePartitionConcurrencyCountStatement
+                                        pure (narrow afterConcurrency (max 0 (fromIntegral cap - running)))
+                                      _ -> pure afterConcurrency
+                                    case afterPartitionConcurrency of
+                                      Just 0 -> stopped DequeueStopPartitionConcurrency
+                                      _ -> do
+                                        latest <- Statements.latestVersionNameTx app
+                                        let isLatest = maybe True (== applicationVersion) latest
+                                            candidatesStatement =
+                                              if hasSharedBudget
+                                                then Statements.dequeueCandidatesNowaitStatement
+                                                else Statements.dequeueCandidatesSkipLockedStatement
+                                        candidates <-
+                                          Tx.statement
+                                            (app, partitionKey, applicationVersion, queueName, isLatest, afterPartitionConcurrency)
+                                            candidatesStatement
+                                        if null candidates
+                                          then pure (Dequeued [] Nothing)
+                                          else do
+                                            flipped <- Tx.statement (app, executorId, applicationVersion, rateLimited, candidates, ownerToken) Statements.dequeueClaimStatement
+                                            pure (Dequeued (map WorkflowId (filter (`elem` flipped) candidates)) Nothing)
+                  pure result
   -- | The queue's room under its global concurrency is the same count
   -- each claim runs: its PENDING rows this application could dequeue, or
   -- unclaimed ones. One statement serves both, so the room a partition
@@ -4054,33 +4291,35 @@ instance SystemDB PostgresSystemDB IO where
       Right () -> case maxTasks of
         Just 0 -> pure (Right [])
         _ -> do
-          result <- runTransactionWith env (withoutConflictReplay env.psdbRetry) "start_queued_partitioned_workflows" $ do
+          -- The walk takes no lock and claims nothing: it finds the idle
+          -- partitions with an eligible head, and each batch below picks
+          -- their heads again under its locks.
+          walkResult <- runTransactionWith env (withoutConflictReplay env.psdbRetry) "start_queued_partitioned_workflows" $ do
             latest <- Statements.latestVersionNameTx app
             let isLatest = maybe True (== applicationVersion) latest
                 cap = fromIntegral dequeueSweepCap
                 sweepLimit = maybe cap (min cap) maxTasks
-                candidatesStatement =
+                partitionsStatement =
                   if sweepLimit < cap
-                    then Statements.partitionSweepRandomCandidatesStatement
-                    else Statements.partitionSweepCandidatesStatement
-            candidates <-
+                    then Statements.partitionSweepRandomPartitionsStatement
+                    else Statements.partitionSweepPartitionsStatement
+            partitions <-
               Tx.statement
                 (queueName, app, applicationVersion, sweepLimit, isLatest)
-                candidatesStatement
-            if null candidates
-              then pure []
-              else do
-                locked <- Tx.statement (candidates, queueName, applicationVersion, app, isLatest) Statements.partitionSweepLockStatement
-                let claiming = filter (`elem` locked) candidates
-                if null claiming
-                  then pure []
-                  else do
-                    flipped <-
-                      Tx.statement
-                        (claiming, queueName, applicationVersion, app, executorId, isLatest, ownerToken)
-                        Statements.partitionSweepFlipStatement
-                    pure (filter (`elem` flipped) claiming)
-          pure (fmap (map WorkflowId) result)
+                partitionsStatement
+            pure (isLatest, partitions)
+          case walkResult of
+            Left err -> pure (Left err)
+            Right (_, []) -> pure (Right [])
+            Right (isLatest, partitions) -> do
+              takeLocks <- claimsTakeLocks env
+              case takeLocks of
+                Left err -> pure (Left err)
+                Right takeLocks -> do
+                  let queueId = partitionClaimQueueId "dbos" queueName
+                      batches = chunksOf (fromIntegral partitionSweepBatchSize) partitions
+                  claimed <- sweepPartitionBatches env queueName app applicationVersion executorId ownerToken isLatest takeLocks queueId batches []
+                  pure (fmap (map WorkflowId) claimed)
   getQueue env name = do
     result <- runSession env "get_queue" (Session.statement name Statements.queueByNameStatement)
     pure (result >>= traverse queueRecordFromRow)

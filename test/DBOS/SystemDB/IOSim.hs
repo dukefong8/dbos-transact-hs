@@ -122,6 +122,8 @@ import DBOS.SystemDB
     getEventStepName,
     invalidInput,
     getResultStepName,
+    resumeOptionProblems,
+    ResumeOptions (..),
     IdempotencyKey (..),
     initialStatus,
     internalQueueName,
@@ -639,7 +641,6 @@ memTimedOutRow now row =
   row
     { workflowRecordStatus = Cancelled,
       workflowRecordOwnerXid = Nothing,
-      workflowRecordQueueName = Nothing,
       workflowRecordDeduplicationId = Nothing,
       workflowRecordStartedAt = Nothing,
       workflowRecordUpdatedAt = now,
@@ -896,7 +897,6 @@ memCancelFresh db cancelIds withChildren fromWorkflow = atomically $ do
               row
                 { workflowRecordStatus = Cancelled,
                   workflowRecordOwnerXid = Nothing,
-                  workflowRecordQueueName = Nothing,
                   workflowRecordDeduplicationId = Nothing,
                   workflowRecordStartedAt = Nothing,
                   workflowRecordCompletedAt = Nothing
@@ -912,8 +912,8 @@ memCancelFresh db cancelIds withChildren fromWorkflow = atomically $ do
 
 -- | The resume transaction body: the self-target refusal, the existence
 -- read, and the guarded update, as the live backend's transaction.
-memResumeFresh :: MemSystemDB s -> [WorkflowId] -> Maybe Text -> Maybe Text -> IOSim s (Either Error [WorkflowId])
-memResumeFresh db resumeIds resumeQueue fromWorkflow = do
+memResumeFresh :: MemSystemDB s -> [WorkflowId] -> ResumeOptions -> Maybe Text -> IOSim s (Either Error [WorkflowId])
+memResumeFresh db resumeIds options fromWorkflow = do
   -- A workflow cannot resume itself: refused inside the caller's
   -- transaction, so a recordable refusal is checkpointed, as the SQL
   -- resume does.
@@ -932,7 +932,8 @@ memResumeFresh db resumeIds resumeQueue fromWorkflow = do
                     ( WorkflowId wid : acc,
                       row
                         { workflowRecordStatus = Enqueued,
-                          workflowRecordQueueName = resumeQueue <|> Just internal,
+                          workflowRecordQueueName = options.resumeQueueName <|> (row.workflowRecordQueueName >>= (\q -> if q == "" then Nothing else Just q)) <|> Just internal,
+                          workflowRecordQueuePartitionKey = options.resumeQueuePartitionKey <|> (row.workflowRecordQueuePartitionKey >>= (\k -> if k == "" then Nothing else Just k)),
                           workflowRecordRecoveryAttempts = 0,
                           workflowRecordDeadline = Nothing,
                           workflowRecordOwnerXid = Nothing,
@@ -1012,8 +1013,8 @@ instance SystemDB (MemSystemDB s) (IOSim s) where
     pure
       ( Right
           ( case filters.workflowFilterWorkflowIds of
-              [] -> [row | row <- Map.elems rows, queuedHere row, attributesHere row, forkedHere row, namedHere row]
-              ids -> [row | wid <- ids, Just row <- [Map.lookup wid rows], queuedHere row, attributesHere row, forkedHere row, namedHere row]
+              [] -> [row | row <- Map.elems rows, queuedHere row, queuesOnlyHere row, statusHere row, attributesHere row, forkedHere row, namedHere row]
+              ids -> [row | wid <- ids, Just row <- [Map.lookup wid rows], queuedHere row, queuesOnlyHere row, statusHere row, attributesHere row, forkedHere row, namedHere row]
           )
       )
     where
@@ -1028,6 +1029,13 @@ instance SystemDB (MemSystemDB s) (IOSim s) where
       queuedHere row = case filters.workflowFilterQueueNames of
         [] -> True
         names -> row.workflowRecordQueueName `elem` (Just <$> names)
+      queuesOnlyHere row
+        | filters.workflowFilterQueuesOnly = row.workflowRecordQueueName /= Nothing
+        | otherwise = True
+      statusHere row = case filters.workflowFilterStatus of
+        [] | filters.workflowFilterQueuesOnly -> row.workflowRecordStatus `elem` [Enqueued, Pending, Delayed]
+        [] -> True
+        statuses -> row.workflowRecordStatus `elem` statuses
       attributesHere row = memAttributesContain row.workflowRecordAttributes filters.workflowFilterAttributes
       forkedHere row = case filters.workflowFilterForkedFrom of
         [] -> True
@@ -1035,8 +1043,6 @@ instance SystemDB (MemSystemDB s) (IOSim s) where
       namedHere row = case filters.workflowFilterNames of
         [] -> True
         names -> row.workflowRecordName `elem` (Just <$> names)
-        [] -> True
-        sources -> row.workflowRecordForkedFrom `elem` (Just . WorkflowId <$> sources)
   getWorkflowChildren db (WorkflowId wid) = do
     rows <- readTVarIO db.memRows
     pure (Right [row.workflowRecordId | row <- Map.elems rows, row.workflowRecordParentWorkflowId == Just (WorkflowId wid)])
@@ -1132,7 +1138,6 @@ instance SystemDB (MemSystemDB s) (IOSim s) where
                 row
                   { workflowRecordStatus = MaxRecoveryAttemptsExceeded,
                     workflowRecordOwnerXid = Nothing,
-                    workflowRecordQueueName = Nothing,
                     workflowRecordDeduplicationId = Nothing,
                     workflowRecordStartedAt = Nothing,
                     workflowRecordUpdatedAt = now,
@@ -1170,10 +1175,12 @@ instance SystemDB (MemSystemDB s) (IOSim s) where
             atomically $ recordCallerJson db cancelStepName callerWid callerStep now (Right moved)
             pure (Right moved)
           Left err -> pure (Left err)
-  resumeWorkflows db ids queue Nothing fromWorkflow
+  resumeWorkflows db ids options Nothing fromWorkflow
     | null ids = pure (Right [])
-    | otherwise = memResumeFresh db ids queue fromWorkflow
-  resumeWorkflows db ids queue (Just c) fromWorkflow = do
+    | otherwise = case resumeOptionProblems options of
+        Just (field, detail) -> pure (Left (invalidInput field detail))
+        Nothing -> memResumeFresh db ids options fromWorkflow
+  resumeWorkflows db ids options (Just c) fromWorkflow = do
     let callerWid = c.stepCallerOwner.ownerWorkflowId
         callerStep = c.stepCallerStep
     rows <- readTVarIO db.memRows
@@ -1182,7 +1189,7 @@ instance SystemDB (MemSystemDB s) (IOSim s) where
       CallerReplayed _ -> memReplayCaller db (callerWid, callerStep)
       CallerRefused err -> pure (Left err)
       _ -> do
-        result <- memResumeFresh db ids queue fromWorkflow
+        result <- memResumeFresh db ids options fromWorkflow
         now <- memDbNow db
         case result of
           Left err
@@ -1614,7 +1621,11 @@ instance SystemDB (MemSystemDB s) (IOSim s) where
                         pure (Right waited)
   getAllNotifications db (WorkflowId widText) = do
     notifications <- readTVarIO db.memNotifications
-    pure (Right (fromMaybe [] (Map.lookup widText notifications)))
+    pure (Right (map hideSentinel (fromMaybe [] (Map.lookup widText notifications))))
+    where
+      hideSentinel notification = case notification.notificationRecordTopic of
+        Just topic | topic == nullTopicSentinel -> notification {notificationRecordTopic = Nothing}
+        _ -> notification
   getAllEvents db (WorkflowId widText) = do
     events <- readTVarIO db.memEvents
     pure
@@ -2014,11 +2025,16 @@ memFork db forks options = atomically $ do
     memForkOne options' owner' (source, chosen, startStep) (ids, rows, steps) =
       let QueueName internal = internalQueueName
           forkedText = fromMaybe (source <> "-fork") chosen
-          -- A fork restarts on the internal queue unless told otherwise, and
-          -- is always enqueued: mirrors the SQL insert ('ENQUEUED', the
-          -- queue default in 'runFork'), so a driven dequeue claims it.
+          -- A fork inherits the source queue, key and priority unless told
+          -- otherwise, falling back to the internal queue only for a source
+          -- with none, and is always enqueued.
           status = Enqueued
-          queueName = options'.forkOptionsQueueName <|> Just internal
+          keepQueue q = if q == "" then Nothing else Just q
+          sourceQueue = Map.lookup source rows >>= (.workflowRecordQueueName) >>= keepQueue
+          sourceKey = Map.lookup source rows >>= (.workflowRecordQueuePartitionKey) >>= keepQueue
+          sourcePriority = maybe 0 (.workflowRecordPriority) (Map.lookup source rows)
+          queueName = options'.forkOptionsQueueName <|> sourceQueue <|> Just internal
+          partKey = options'.forkOptionsQueuePartitionKey <|> sourceKey
           row = case Map.lookup source rows of
             Just origin ->
               origin
@@ -2027,7 +2043,8 @@ memFork db forks options = atomically $ do
                   workflowRecordOutput = Nothing,
                   workflowRecordError = Nothing,
                   workflowRecordQueueName = queueName,
-                  workflowRecordQueuePartitionKey = options'.forkOptionsQueuePartitionKey,
+                  workflowRecordQueuePartitionKey = partKey,
+                  workflowRecordPriority = sourcePriority,
                   workflowRecordForkedFrom = Just (WorkflowId source),
                   workflowRecordWasForkedFrom = True,
                   workflowRecordRecoveryAttempts = 0
@@ -2036,7 +2053,7 @@ memFork db forks options = atomically $ do
               (memFreshRow (newWorkflow forkedText) Nothing owner')
                 { workflowRecordStatus = status,
                   workflowRecordQueueName = queueName,
-                  workflowRecordQueuePartitionKey = options'.forkOptionsQueuePartitionKey,
+                  workflowRecordQueuePartitionKey = partKey,
                   workflowRecordForkedFrom = Just (WorkflowId source),
                   workflowRecordWasForkedFrom = True
                 }
@@ -2664,11 +2681,12 @@ memRewind db wid cut sysOpts caller = do
                 stored' = Map.filterWithKey (\(w, _) _ -> w /= wid) stored
                 seen' = foldr (Set.delete . (.notificationRecordMessageUuid)) seen dropped
                 QueueName internal = internalQueueName
+                keepQueue q = if q == "" then Nothing else Just q
                 row' =
                   row
                     { workflowRecordStatus = Enqueued,
-                      workflowRecordQueueName = Just (fromMaybe internal sysOpts.sysRewindQueueName),
-                      workflowRecordQueuePartitionKey = sysOpts.sysRewindQueuePartitionKey,
+                      workflowRecordQueueName = sysOpts.sysRewindQueueName <|> (row.workflowRecordQueueName >>= keepQueue) <|> Just internal,
+                      workflowRecordQueuePartitionKey = sysOpts.sysRewindQueuePartitionKey <|> (row.workflowRecordQueuePartitionKey >>= keepQueue),
                       workflowRecordAppVersion = sysOpts.sysRewindAppVersion <|> row.workflowRecordAppVersion,
                       workflowRecordRecoveryAttempts = 0,
                       workflowRecordOwnerXid = Nothing,

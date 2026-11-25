@@ -93,6 +93,8 @@ import DBOS.SystemDB
     durationFromSecs,
     RenameFrom (..),
     defaultForkOptions,
+    ResumeOptions (..),
+    defaultResumeOptions,
     defaultRetryPolicy,
     defaultWorkflowFilter,
     addTimeout,
@@ -2886,7 +2888,7 @@ lifecycleWriteTests getBackend =
         unique <- freshWorkflowId
         withBackend getBackend $ \env -> do
           _ <- insertFixtureChecked env (defaultFixture unique) {fixtureStatus = "CANCELLED"}
-          refused <- resumeWorkflows env [WorkflowId unique] (Just "q") Nothing (Just unique)
+          refused <- resumeWorkflows env [WorkflowId unique] (defaultResumeOptions {resumeQueueName = Just "q"}) Nothing (Just unique)
           case refused of
             Left (InvalidInput {}) -> pure ()
             other -> fail ("expected InvalidInput, got: " <> show other)
@@ -2916,11 +2918,11 @@ lifecycleWriteTests getBackend =
           _ <- insertFixtureChecked env (defaultFixture target) {fixtureStatus = "CANCELLED"}
           _ <- insertFixtureChecked env (defaultFixture caller)
           let callerKey = Just (StepCaller (WorkflowOwner (WorkflowId caller) (fixtureOwner caller)) 3)
-          first <- resumeWorkflows env [WorkflowId target] (Just "q") callerKey Nothing
+          first <- resumeWorkflows env [WorkflowId target] (defaultResumeOptions {resumeQueueName = Just "q"}) callerKey Nothing
           case first of
             Left err -> fail ("expected the first resume, got: " <> show err)
             Right [resumedId] -> do
-              replayed <- resumeWorkflows env [WorkflowId target] (Just "q") callerKey Nothing
+              replayed <- resumeWorkflows env [WorkflowId target] (defaultResumeOptions {resumeQueueName = Just "q"}) callerKey Nothing
               replayed @?= Right [resumedId]
               steps <- listSteps env (WorkflowId caller) False Nothing Nothing Nothing
               case steps of
@@ -2936,7 +2938,7 @@ lifecycleWriteTests getBackend =
           -- before the work, as Rust's owner check refuses it.
           _ <- insertFixtureChecked env (defaultFixture unique)
           let callerKey = Just (StepCaller (WorkflowOwner (WorkflowId unique) (fixtureOwner unique)) 5)
-          refused <- resumeWorkflows env [WorkflowId unique] Nothing callerKey (Just unique)
+          refused <- resumeWorkflows env [WorkflowId unique] defaultResumeOptions callerKey (Just unique)
           case refused of
             Left (InvalidInput {}) -> pure ()
             other -> fail ("expected InvalidInput, got: " <> show other)
@@ -2966,11 +2968,11 @@ lifecycleWriteTests getBackend =
         missing <- freshWorkflowId
         withBackend getBackend $ \env -> do
           _ <- insertFixtureChecked env (defaultFixture present) {fixtureStatus = "CANCELLED", fixtureRecoveryAttempts = Just 3, fixtureOwnerXid = Just "held-owner"}
-          absent <- resumeWorkflows env [WorkflowId present, WorkflowId missing] (Just "q") Nothing Nothing
+          absent <- resumeWorkflows env [WorkflowId present, WorkflowId missing] (defaultResumeOptions {resumeQueueName = Just "q"}) Nothing Nothing
           case absent of
             Left (NonExistentWorkflow {workflowIds = ids}) -> ids @?= [missing]
             other -> fail ("expected the missing id, got: " <> show other)
-          resumed <- resumeWorkflows env [WorkflowId present] (Just "q") Nothing Nothing
+          resumed <- resumeWorkflows env [WorkflowId present] (defaultResumeOptions {resumeQueueName = Just "q"}) Nothing Nothing
           case resumed of
             Right ids -> map unId ids @?= [present]
             other -> fail ("expected a resume, got: " <> show other)
@@ -3055,7 +3057,7 @@ lifecycleWriteTests getBackend =
           case cancelled of
             Left (WorkflowCancelled {workflowId}) -> workflowId @?= unique
             other -> fail ("expected WorkflowCancelled for the cancelled row, got: " <> show other)
-          _ <- resumeWorkflows env [WorkflowId unique] Nothing Nothing Nothing
+          _ <- resumeWorkflows env [WorkflowId unique] defaultResumeOptions Nothing Nothing
           handed <- write
           case handed of
             Left (WorkflowConflict {workflowId}) -> workflowId @?= unique

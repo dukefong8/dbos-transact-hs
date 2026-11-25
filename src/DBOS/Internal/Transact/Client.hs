@@ -87,7 +87,7 @@ import DBOS.Internal.SystemDB.Error qualified as SystemDBError
 import DBOS.Internal.SystemDB.Postgres.Backend (PostgresSystemDB, Settings (..))
 import DBOS.Internal.SystemDB.Postgres.Backend qualified as Postgres
 import DBOS.Internal.SystemDB.Retry (uuidEntropy)
-import DBOS.Internal.SystemDB.Types (AppScope (..), Change (..), Duration, EncodedSendMessage (..), EncodedValue (..), Fork (..), ForkOptions (..), IdempotencyKey (..), IdleTransactionTimeout (..), NewQueue (..), NewWorkflow (..), OnExistingQueue (..), PollingConcurrency (PollingDefault), QualifiedWorkflowName, QueueName (..), QueueRecord (queueRecordName), RewindOptions (..), Serialization (..), SerializedWorkflowValue (..), StepRecord (..), Topic (..), UpsertedQueue (upsertedAfter, upsertedBefore), UpdatedQueue (updatedAfter, updatedBefore), VersionInfo (..), WorkflowDelay, WorkflowFilter (..), WorkflowId (..), WorkflowIdReusePolicy (..), WorkflowRecord (..), WorkflowStatus, durationIsZero, idleTimeoutValidate, internalQueueName, newWorkflow, qualifiedClassName, qualifiedConfigName, qualifiedName, sysRewindOptions, timestampNow, validateNewWorkflow, validateSendKeys)
+import DBOS.Internal.SystemDB.Types (AppScope (..), Change (..), Duration, EncodedSendMessage (..), EncodedValue (..), Fork (..), ForkOptions (..), IdempotencyKey (..), IdleTransactionTimeout (..), NewQueue (..), NewWorkflow (..), OnExistingQueue (..), PollingConcurrency (PollingDefault), QualifiedWorkflowName, QueueName (..), QueueRecord (queueRecordName), ResumeOptions (..), RewindOptions (..), Serialization (..), SerializedWorkflowValue (..), StepRecord (..), Topic (..), UpsertedQueue (upsertedAfter, upsertedBefore), UpdatedQueue (updatedAfter, updatedBefore), VersionInfo (..), WorkflowDelay, WorkflowFilter (..), WorkflowId (..), WorkflowIdReusePolicy (..), WorkflowRecord (..), WorkflowStatus, durationIsZero, idleTimeoutValidate, internalQueueName, newWorkflow, qualifiedClassName, qualifiedConfigName, qualifiedName, sysRewindOptions, timestampNow, validateNewWorkflow, validateSendKeys)
 import DBOS.Internal.Transact.Config (Serializer (..), defaultOutcomePollInterval, serializerName, systemDatabaseUrlEnv)
 import DBOS.Internal.Transact.Connection (Connection (..), Owner (..), SomeSystemDB (..), generatedWorkflowId, newConnection, releaseConnection, withConnection)
 import DBOS.Internal.Transact.Error qualified as TransactError
@@ -531,9 +531,9 @@ clientCancelWorkflows client workflowIds includeChildren = do
 
 -- | Resume workflows from outside, optionally onto a queue.
 clientResumeWorkflows :: Monad m
-                      => Client m -> [WorkflowId] -> Maybe Text -> m (Either (TransactError.Error TransactError.EngineOnly) [WorkflowId])
-clientResumeWorkflows client workflowIds queueName = do
-  result <- withConnection client.conn (\db -> SystemDB.resumeWorkflows db workflowIds queueName Nothing Nothing)
+                      => Client m -> [WorkflowId] -> ResumeOptions -> m (Either (TransactError.Error TransactError.EngineOnly) [WorkflowId])
+clientResumeWorkflows client workflowIds options = do
+  result <- withConnection client.conn (\db -> SystemDB.resumeWorkflows db workflowIds options Nothing Nothing)
   pure result
 
 -- | Delete workflows from outside.

@@ -78,7 +78,7 @@ class Monad m => SystemDB db m where
   -- TypeScript and Python oracles allow a workflow to cancel itself. Rust
   -- wins by default where the oracles disagree, so the refusal stands.
   cancelWorkflows :: db -> [WorkflowId] -> Bool -> Maybe StepCaller -> Maybe Text -> m (Either Error [WorkflowId])
-  resumeWorkflows :: db -> [WorkflowId] -> Maybe Text -> Maybe StepCaller -> Maybe Text -> m (Either Error [WorkflowId])
+  resumeWorkflows :: db -> [WorkflowId] -> Types.ResumeOptions -> Maybe StepCaller -> Maybe Text -> m (Either Error [WorkflowId])
   -- The deleter presents its owner when it runs as a step: a stale
   -- execution deletes nothing. Client and engine paths pass 'Nothing'.
   -- One value, not a caller plus a separate token: the row refused for

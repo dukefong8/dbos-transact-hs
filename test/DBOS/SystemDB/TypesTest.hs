@@ -22,6 +22,7 @@ import DBOS.Transact
   WorkflowStatus (..),
   )
 import DBOS.Internal.SystemDB.Types (MessageUUID (..), NotificationRow (..), notificationRowForMessage, nullTopicSentinel)
+import DBOS.Internal.SystemDB.Postgres.Backend qualified as PostgresBackend
 import DBOS.Internal.Transact.Debouncer (debounceDedupKey)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, testCase, (@?=))
@@ -45,6 +46,7 @@ tests =
       debounceTests,
       outcomeTests,
       notificationTests,
+      claimLockTests,
       ownerTests,
       idleTimeoutTests
     ]
@@ -56,6 +58,35 @@ ownerTests =
     [ testCase "an owner carries its row and token" $
         let owner = WorkflowOwner {ownerWorkflowId = WorkflowId "wf", ownerToken = "tok"}
          in (owner.ownerWorkflowId, owner.ownerToken) @?= (WorkflowId "wf", "tok")
+    ]
+
+-- | Claim-lock keys hash the cross-SDK formula identically: the golden pins
+-- come from the oracle's @claim_lock_keys_follow_the_shared_formula@, so a
+-- claimer in any language takes the same lock. Mirrors Rust #170.
+claimLockTests :: TestTree
+claimLockTests =
+  testGroup
+    "Claim locks"
+    [ testCase "a queue-wide claim hashes its scope" $
+        PostgresBackend.queueClaimLockKey "dbos" "orders" Nothing @?= 8929993115748756812,
+      testCase "a partition claim hashes its scope" $
+        PostgresBackend.queueClaimLockKey "dbos" "orders" (Just "alpha") @?= -5914539597006512337,
+      testCase "a claim hashes quotes controls and non-ASCII like every SDK" $
+        PostgresBackend.queueClaimLockKey "my_schema" "queue \"q\"" (Just "ключ-é😀") @?= -5686958513727008818,
+      testCase "a claim hashes tabs newlines and backslashes like every SDK" $
+        PostgresBackend.queueClaimLockKey "dbos" "tab\tq" (Just "line\nbreak\\") @?= -3481558939802086868,
+      testCase "a claim hashes control characters like every SDK" $
+        PostgresBackend.queueClaimLockKey "dbos" "q\x01\x08\x0c\x7f\&\x2028" Nothing @?= -6693096782072589637,
+      testCase "a sweep batch hashes its queue" $
+        PostgresBackend.partitionClaimQueueId "dbos" "orders" @?= 90898642,
+      testCase "a sweep batch hashes its partitions" $ do
+        PostgresBackend.partitionClaimLockId "alpha" @?= -1898711379
+        PostgresBackend.partitionClaimLockId "p0" @?= 379280258
+        PostgresBackend.partitionClaimLockId "ключ-é😀" @?= 1192220896,
+      testCase "a version string names its dialect" $ do
+        PostgresBackend.parseDialect "PostgreSQL 15.4 on aarch64-apple-darwin" @?= PostgresBackend.PostgresDialect
+        PostgresBackend.parseDialect "CockroachDB CCL v23.2.5 (x86_64-apple-darwin)" @?= PostgresBackend.CockroachDialect
+        PostgresBackend.parseDialect "" @?= PostgresBackend.PostgresDialect
     ]
 
 -- | A workflow's qualified name holds one spelling of absence, displays

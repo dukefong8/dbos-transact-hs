@@ -102,6 +102,9 @@ import DBOS.Internal.SystemDB.Types
     listWorkflowsStepName,
     refuseInvalidForks,
     resumeStepName,
+    ResumeOptions (..),
+    resumeOptionProblems,
+    resumeOptionsValidate,
     rewindOptionProblems,
     rewindStepName,
     setWorkflowDelayStepName,
@@ -226,17 +229,20 @@ cancelWorkflowInWorkflow :: (MonadDelay m, MonadAsync m)
 cancelWorkflowInWorkflow wctx workflowId = void <$> cancelWorkflowsInWorkflow wctx [workflowId] False
 
 resumeWorkflows :: Monad m
-                => Connection m -> [WorkflowId] -> Maybe Text -> Maybe Text -> m (Either (TransactError.Error TransactError.EngineOnly) [WorkflowId])
-resumeWorkflows conn workflowIds queueName fromWorkflow = do
-  result <- withConnection conn (\db -> SystemDB.resumeWorkflows db workflowIds queueName Nothing fromWorkflow)
-  case result of
-    Left err -> pure (Left err)
-    -- Mirrors @resume_all@: what moved against what was asked — an id that
-    -- had already finished still counts as requested, so this announces
-    -- unconditionally.
-    Right resumed -> do
-      announceResume conn workflowIds resumed
-      pure (Right resumed)
+                => Connection m -> [WorkflowId] -> ResumeOptions -> Maybe Text -> m (Either (TransactError.Error TransactError.EngineOnly) [WorkflowId])
+resumeWorkflows conn workflowIds options fromWorkflow = do
+  case resumeOptionsValidate options of
+    Left err -> pure (Left (TransactError.refusedArgument "resume workflows" err))
+    Right () -> do
+      result <- withConnection conn (\db -> SystemDB.resumeWorkflows db workflowIds options Nothing fromWorkflow)
+      case result of
+        Left err -> pure (Left err)
+        -- Mirrors @resume_all@: what moved against what was asked — an id that
+        -- had already finished still counts as requested, so this announces
+        -- unconditionally.
+        Right resumed -> do
+          announceResume conn workflowIds resumed
+          pure (Right resumed)
 
 -- | Mirrors @resume_all@: what moved against what was asked — an id that
 -- had already finished still counts as requested, so this announces
@@ -250,16 +256,16 @@ announceResume conn requested resumed =
 -- transaction, so a crash cannot resume without its checkpoint. Same leaf
 -- rule as every in-workflow call.
 resumeWorkflowsInWorkflow :: (MonadDelay m, MonadAsync m)
-                          => WorkflowCtx exec m -> [WorkflowId] -> Maybe Text -> m (Either (TransactError.Error TransactError.EngineOnly) [WorkflowId])
-resumeWorkflowsInWorkflow wctx workflowIds queueName = do
+                          => WorkflowCtx exec m -> [WorkflowId] -> ResumeOptions -> m (Either (TransactError.Error TransactError.EngineOnly) [WorkflowId])
+resumeWorkflowsInWorkflow wctx workflowIds options = do
   placement <- placeCall wctx
   placed <- checkHereOn wctx placement resumeStepName
   case placed of
     Left err -> pure (Left err)
-    Right DurabilityPlain -> resumeWorkflows conn workflowIds queueName (Just (workflowId wctx))
+    Right DurabilityPlain -> resumeWorkflows conn workflowIds options (Just (workflowId wctx))
     Right (DurabilityRecorded wctx' stepId') -> do
       let caller = Just (StepCaller (workflowOwner wctx') stepId')
-      result <- withConnection conn (\db -> SystemDB.resumeWorkflows db workflowIds queueName caller (Just (workflowId wctx')))
+      result <- withConnection conn (\db -> SystemDB.resumeWorkflows db workflowIds options caller (Just (workflowId wctx')))
       case result of
         Left err -> pure (Left err)
         Right resumed -> do
@@ -272,9 +278,9 @@ resumeWorkflowsInWorkflow wctx workflowIds queueName = do
 -- its handle: the singular of 'resumeWorkflowsInWorkflow'. Mirrors Rust
 -- @resume_workflow@.
 resumeWorkflowInWorkflow :: (MonadDelay m, MonadAsync m)
-                         => WorkflowCtx exec m -> WorkflowId -> Maybe Text -> m (Either (TransactError.Error TransactError.EngineOnly) (WorkflowHandle m e))
-resumeWorkflowInWorkflow wctx workflowId queue = do
-  resumed <- resumeWorkflowsInWorkflow wctx [workflowId] queue
+                         => WorkflowCtx exec m -> WorkflowId -> ResumeOptions -> m (Either (TransactError.Error TransactError.EngineOnly) (WorkflowHandle m e))
+resumeWorkflowInWorkflow wctx workflowId options = do
+  resumed <- resumeWorkflowsInWorkflow wctx [workflowId] options
   case resumed of
     Left err -> pure (Left err)
     Right _  -> pure (Right (retrieveWorkflowInWorkflow wctx workflowId))

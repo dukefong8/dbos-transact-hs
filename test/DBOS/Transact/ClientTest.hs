@@ -21,7 +21,7 @@ import Hasql.Session qualified as Session
 import Pqi.Ffi qualified as Pqi
 import Hasql.Statement qualified as Statement
 import Hasql.Transaction qualified as Tx
-import DBOS.SystemDB (AppScope (..), QueueRecord (..), VersionInfo (..), WorkflowFilter (..), WorkflowId (..), WorkflowIdReusePolicy (..), WorkflowRecord (..), WorkflowStatus (..), defaultForkOptions, defaultWorkflowFilter, durationFromSecs, forkNew, getWorkflow, millisDuration, secondsDuration)
+import DBOS.SystemDB (AppScope (..), QueueRecord (..), ResumeOptions (..), VersionInfo (..), WorkflowFilter (..), WorkflowId (..), WorkflowIdReusePolicy (..), WorkflowRecord (..), WorkflowStatus (..), defaultForkOptions, defaultResumeOptions, defaultWorkflowFilter, durationFromSecs, forkNew, getWorkflow, millisDuration, secondsDuration)
 import DBOS.SystemDB qualified as SystemDB
 import DBOS.Internal.SystemDB.Error qualified as SystemDBError
 import DBOS.SystemDB.Postgres qualified as Postgres
@@ -1217,7 +1217,7 @@ tests =
               Right _ -> pure ()
             cancelled <- clientCancelWorkflows client [WorkflowId workflowText] False
             cancelled @?= Right [WorkflowId workflowText]
-            resumed <- clientResumeWorkflows client [WorkflowId workflowText] Nothing
+            resumed <- clientResumeWorkflows client [WorkflowId workflowText] defaultResumeOptions
             resumed @?= Right [WorkflowId workflowText],
       testCase "a client forks a workflow the application then runs" $ do
         fresh <- UUID.V4.nextRandom

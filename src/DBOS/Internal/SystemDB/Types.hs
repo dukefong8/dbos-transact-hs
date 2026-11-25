@@ -171,6 +171,7 @@ module DBOS.Internal.SystemDB.Types
     streamClosedSentinel,
     isStreamClosed,
     dequeueSweepCap,
+    partitionSweepBatchSize,
     secondsDuration,
     millisDuration,
     durationIsZero,
@@ -205,6 +206,10 @@ module DBOS.Internal.SystemDB.Types
     defaultForkOptions,
     RewindOptions (..),
     defaultRewindOptions,
+    ResumeOptions (..),
+    defaultResumeOptions,
+    resumeOptionProblems,
+    resumeOptionsValidate,
     SysRewindOptions (..),
     sysRewindOptions,
     rewindOptionProblems,
@@ -990,6 +995,12 @@ pollingPermits (PollingAtMost cap) _ = fromIntegral cap
 dequeueSweepCap :: Word32
 dequeueSweepCap = 8192
 
+-- | Partitions claimed per transaction of a partitioned sweep. One short
+-- transaction per batch, so a sweep holds at most a batch's locks, and only
+-- while it claims that batch. Mirrors @partition_batch_size@.
+partitionSweepBatchSize :: Word32
+partitionSweepBatchSize = 64
+
 
 -- | A queue as the registry holds it. Periods are fractional seconds in the
 -- schema, read through 'durationFromSecs'. Mirrors Rust @QueueRecord@.
@@ -1060,8 +1071,10 @@ data Dequeued = Dequeued
 -- limit, in the order the claim checks them, whose remaining room came to
 -- zero: worker concurrency, then the rate limits, then the concurrency
 -- limits, the queue-wide one ahead of the per-partition one at each step.
--- Constructor prefixes are the port's collision deviation (@RateLimit@ is
--- taken). Mirrors Rust @DequeueStop@.
+-- A held advisory lock is not contention: the claim reports it and the
+-- poller moves on at the usual interval with no backoff. Constructor
+-- prefixes are the port's collision deviation (@RateLimit@ is taken).
+-- Mirrors Rust @DequeueStop@.
 data DequeueStop
   = DequeueStopWorkerConcurrency
   | DequeueStopPartitionWorkerConcurrency
@@ -1069,6 +1082,8 @@ data DequeueStop
   | DequeueStopPartitionRateLimit
   | DequeueStopConcurrency
   | DequeueStopPartitionConcurrency
+  | DequeueStopClaimLock
+  | DequeueStopPartitionClaimLock
   deriving stock (Eq, Show)
 
 -- | Whether the limit is counted across the whole queue, whichever
@@ -1082,9 +1097,11 @@ spansPartitions stop = case stop of
   DequeueStopWorkerConcurrency -> True
   DequeueStopRateLimit -> True
   DequeueStopConcurrency -> True
+  DequeueStopClaimLock -> True
   DequeueStopPartitionWorkerConcurrency -> False
   DequeueStopPartitionRateLimit -> False
   DequeueStopPartitionConcurrency -> False
+  DequeueStopPartitionClaimLock -> False
 
 -- | A queue to register, as the caller supplies it. Separate from
 -- 'QueueRecord' because registering does not require an owner. Mirrors Rust
@@ -1821,9 +1838,8 @@ forkOptionProblems options =
 
 -- | Where a rewound workflow re-runs. Mirrors Rust @RewindOptions@: the cut
 -- step rides with the options (unlike the sysdb-internal split, whose
--- lifetimes need no translation), the version is kept when unset, and an
--- unset queue means the internal queue with no partition — not the
--- workflow's previous ones.
+-- lifetimes need no translation). Only what is given changes: the version,
+-- the queue and its partition each keep the workflow's own when unset.
 data RewindOptions = RewindOptions
   { rewindStartStep           :: Int32,
     rewindAppVersion          :: Maybe Text,
@@ -1865,6 +1881,44 @@ sysRewindOptions options =
       sysRewindQueueName = options.rewindQueueName,
       sysRewindQueuePartitionKey = options.rewindQueuePartitionKey
     }
+
+-- | Where a resumed workflow goes. Lives here rather than in Management
+-- (the oracle's @management.rs@ home) so the system-database trait can take
+-- it without importing the engine layer. Mirrors Rust @ResumeOptions@: only
+-- the queue columns given change, the rest of the row resets as ever.
+data ResumeOptions = ResumeOptions
+  { resumeQueueName         :: Maybe Text,
+    resumeQueuePartitionKey :: Maybe Text
+  }
+  deriving stock (Eq, Show)
+
+-- | No queue move. Mirrors @ResumeOptions::default@.
+defaultResumeOptions :: ResumeOptions
+defaultResumeOptions =
+  ResumeOptions
+    { resumeQueueName = Nothing,
+      resumeQueuePartitionKey = Nothing
+    }
+
+-- | The first problem the options carry, if any. Shared by the engine
+-- refusal and the system-database refusal so the two cannot disagree.
+resumeOptionProblems :: ResumeOptions -> Maybe (Text, Text)
+resumeOptionProblems options =
+  case find (maybe False Text.null . snd) optionals of
+    Just (field, _) -> Just (field, "must be absent rather than empty")
+    Nothing -> Nothing
+  where
+    optionals =
+      [ ("queue_name", options.resumeQueueName),
+        ("queue_partition_key", options.resumeQueuePartitionKey)
+      ]
+
+-- | Refuse empty queue options on the engine channel.
+-- Mirrors @refuse_invalid_resume_options@.
+resumeOptionsValidate :: ResumeOptions -> Either Error ()
+resumeOptionsValidate options = case resumeOptionProblems options of
+  Nothing -> Right ()
+  Just (field, detail) -> Left (invalidInput field detail)
 
 -- | The first problem the options carry, if any: the cut must not be
 -- negative, and an empty option would replace rather than keep. Pure

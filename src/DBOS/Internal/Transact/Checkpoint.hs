@@ -157,9 +157,7 @@ placementStepId placement =
 -- | The id this pending call claimed when built, or 'Nothing' if none.
 pendingStepId :: PendingStep exec m a -> Maybe Int
 pendingStepId pending =
-  case pending.placement of
-    Just placement -> placementStepId placement
-    Nothing        -> Nothing
+  placementStepId =<< pending.placement
 
 -- | Whether a call built here may be polled where the ambient context is in
 -- scope, and what polling it there means. An id is a claim on one position
@@ -169,7 +167,7 @@ checkHere :: StepPlacement exec m -> Text -> Maybe (StepCtx exec m) -> Either (E
 checkHere placement step ambient =
   case (placement, ambient) of
     (Recorded wctx stepId', Just here)
-      | isSameExecution here.stepCtxWorkflow wctx && stepId here == Nothing ->
+      | isSameExecution here.stepCtxWorkflow wctx && isNothing (stepId here) ->
           Right (DurabilityRecorded wctx stepId')
     (PlacementInsideStep built, Just here)
       | sameStepBody built here ->
@@ -181,8 +179,8 @@ checkHere placement step ambient =
     -- marker, and 'placeNestedCall' carries the handed view — so the arm
     -- stands for the boundary-built form only.
     (PlacementInsideStep built, Just here)
-      | stepMarker built == Nothing
-      , stepMarker here == Nothing
+      | isNothing (stepMarker built)
+      , isNothing (stepMarker here)
       , isSameExecution built.stepCtxWorkflow here.stepCtxWorkflow ->
           Right DurabilityPlain
     (Outside, Nothing) -> Right DurabilityPlain

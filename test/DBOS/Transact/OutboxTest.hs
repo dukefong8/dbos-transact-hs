@@ -242,7 +242,7 @@ withOutboxFixture getBackend getTracer body = do
               row <- readRowShared (SomeSystemDB backend) wid
               pure (fmap (.workflowRecordStatus) row),
             obResumeNotification = \wid -> do
-              resumed <- resumeWorkflow dbos wid Nothing
+              resumed <- resumeWorkflow dbos wid defaultResumeOptions
               case resumed of
                 Left err -> throwIO (userError (show err))
                 Right _  -> pure ()
@@ -254,7 +254,7 @@ withOutboxFixture getBackend getTracer body = do
               row <- readRowShared (SomeSystemDB backend) wid
               pure (fmap (.workflowRecordStatus) row),
             obResumeAtomic = \wid -> do
-              resumed <- resumeWorkflow dbos wid Nothing
+              resumed <- resumeWorkflow dbos wid defaultResumeOptions
               case resumed of
                 Left err -> throwIO (userError (show err))
                 Right _  -> pure ()

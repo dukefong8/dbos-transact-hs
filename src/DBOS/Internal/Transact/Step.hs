@@ -23,12 +23,11 @@ module DBOS.Internal.Transact.Step
 where
 
 import Data.Aeson (FromJSON, ToJSON)
-import Data.Text (pack)
 import Data.Text qualified as Text
 import DBOS.Internal.Prelude
 import DBOS.Internal.SystemDB.Class qualified as SystemDB
 import DBOS.Internal.SystemDB.Error qualified as SystemDBError
-import DBOS.Internal.SystemDB.Types (AwaitedOutcome (..), Duration, Outcome (..), Serialization (..), SerializedWorkflowValue (..), StepRecord (..), StepTiming (..), WorkflowId (..), WorkflowRecord (..), WorkflowStatus (..), durationAsMillis, durationFromSecs, durationSeconds, durationMicros, secondsDuration, timestampNow)
+import DBOS.Internal.SystemDB.Types (AwaitedOutcome (..), Duration, Outcome (..), Serialization (..), SerializedWorkflowValue (..), StepRecord (..), StepTiming (..), WorkflowId (..), WorkflowRecord (..), WorkflowStatus (..), durationAsMillis, durationFromSecs, durationMicros, durationSeconds, secondsDuration, timestampNow)
 import DBOS.Internal.Transact.Checkpoint (PendingStep (..), StepDurability (..), StepPlacement (..), checkHereOn, placeCall)
 import DBOS.Internal.Transact.Config (Serializer (..), serializerName)
 import DBOS.Internal.Transact.Connection (Connection (..))
@@ -285,7 +284,7 @@ replayStep name _stepId record =
           Left (TransactError.fromSerializationError (Serialization.UnknownSerialization {name = tag}))
         _ -> case TransactError.decodeErrorText errorText of
           Right err -> Left err
-          Left _ -> Left (TransactError.StepFailed name errorText)
+          Left _    -> Left (TransactError.StepFailed name errorText)
       Nothing ->
         -- A NULL output column is the recorded unit result, not a missing
         -- one: the oracle decodes it as JSON @null@. Keep the same codec
@@ -300,7 +299,7 @@ replayStep name _stepId record =
   where
     codecFailure err = case codecUnknownTag err of
       Just tag -> TransactError.fromSerializationError (Serialization.UnknownSerialization {name = tag})
-      Nothing -> TransactError.fromSerializationError (Serialization.Deserialization "result" (codecErrorText err))
+      Nothing  -> TransactError.fromSerializationError (Serialization.Deserialization "result" (codecErrorText err))
 
 -- | How a step retries, times out and decides. Mirrors Rust @StepOptions@.
 -- Defaults are the three-way majority: one attempt (no retrying), a
@@ -361,7 +360,7 @@ stepBackoff options failures =
         -- A nonsensical rate (negative, NaN, infinite) or a wait at or past
         -- the cap saturates to the cap rather than aborting.
         Just duration | duration < options.maxInterval -> duration
-        _ -> options.maxInterval
+        _                                              -> options.maxInterval
 
 -- | 'runStep' with the oracle's retry seam: the body returns its
 -- failure as a value, the options decide whether it is worth retrying, each
@@ -542,7 +541,7 @@ driveStepWith options wctx name placement body = do
                       -- is cancelled here because 'race' only cancels the
                       -- losing wait, not the async behind it.
                       Left value -> cancel observer >> pure value
-                      Right () -> preempted task
+                      Right ()   -> preempted task
                   withObserverAndTimeout task observer limit = do
                     finished <- race (race (wait task) (wait observer)) (threadDelay (durationMicros limit))
                     case finished of
@@ -558,8 +557,8 @@ driveStepWith options wctx name placement body = do
                           Just (Right value) -> cancel observer >> pure value
                           -- The body panicked at the same instant: propagate
                           -- the panic, never record it as a timeout.
-                          Just (Left exn) -> cancel observer >> throwIO exn
-                          _ -> timedOut task limit >>= \outcome -> cancel observer >> pure outcome
+                          Just (Left exn)    -> cancel observer >> throwIO exn
+                          _                  -> timedOut task limit >>= \outcome -> cancel observer >> pure outcome
                   withoutObserver limit = do
                     task <- async (withInheritedStepScope wctx' sctx (body sctx))
                     finished <- race (wait task) (threadDelay (durationMicros limit))
@@ -573,17 +572,17 @@ driveStepWith options wctx name placement body = do
                           Just (Right value) -> pure value
                           -- As above: a body that panicked at the expiry
                           -- propagates its exception instead of a timeout.
-                          Just (Left exn) -> throwIO exn
-                          _ -> timedOut task limit
+                          Just (Left exn)    -> throwIO exn
+                          _                  -> timedOut task limit
               if options.preemptible
                 then do
                   task <- async (withInheritedStepScope wctx' sctx (body sctx))
                   observer <- async observeCancellation
                   case options.timeout of
-                    Nothing -> withObserver task observer
+                    Nothing    -> withObserver task observer
                     Just limit -> withObserverAndTimeout task observer limit
                 else case options.timeout of
-                  Nothing -> body sctx
+                  Nothing    -> body sctx
                   Just limit -> withoutObserver limit
           case result of
             Right value -> pure (Right value)

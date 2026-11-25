@@ -90,6 +90,7 @@ import DBOS.Internal.SystemDB.Types
     ForkOptions,
     ForkPoint,
     IdempotencyKey,
+    ResumeOptions (..),
     RewindOptions (..),
     EncodedSendMessage (..),
     NewWorkflow (..),
@@ -600,9 +601,9 @@ cancelWorkflows dbos workflowIds includeChildren =
     Management.cancelWorkflows executor.conn workflowIds includeChildren Nothing
 
 resumeWorkflows :: (MonadMVar m)
-                => DBOS m -> [WorkflowId] -> Maybe Text -> m (Either (TransactError.Error TransactError.EngineOnly) [WorkflowId])
-resumeWorkflows dbos workflowIds queueName = do
-  withExecutor dbos "resume workflows" $ \executor -> Management.resumeWorkflows executor.conn workflowIds queueName Nothing
+                => DBOS m -> [WorkflowId] -> ResumeOptions -> m (Either (TransactError.Error TransactError.EngineOnly) [WorkflowId])
+resumeWorkflows dbos workflowIds options = do
+  withExecutor dbos "resume workflows" $ \executor -> Management.resumeWorkflows executor.conn workflowIds options Nothing
 
 -- | Moves a delayed workflow's release: brought forward to now, the
 -- supervisor releases it on its next pass. The launched-instance guard
@@ -723,9 +724,9 @@ cancelWorkflow dbos workflowId = void <$> cancelWorkflows dbos [workflowId] Fals
 -- | Resumes one workflow, optionally onto a queue, and hands back its
 -- handle. Mirrors Rust @DBOS::resume@ / @resume_with@.
 resumeWorkflow :: (MonadMVar m)
-               => DBOS m -> WorkflowId -> Maybe Text -> m (Either (TransactError.Error TransactError.EngineOnly) (WorkflowHandle m e))
-resumeWorkflow dbos workflowId queue = do
-  resumed <- resumeWorkflows dbos [workflowId] queue
+               => DBOS m -> WorkflowId -> ResumeOptions -> m (Either (TransactError.Error TransactError.EngineOnly) (WorkflowHandle m e))
+resumeWorkflow dbos workflowId options = do
+  resumed <- resumeWorkflows dbos [workflowId] options
   case resumed of
     Left err -> pure (Left err)
     Right _  -> retrieveWorkflow dbos workflowId

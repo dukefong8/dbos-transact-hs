@@ -28,6 +28,7 @@ import DBOS.SystemDB
     Fork (..),
     ForkOptions (..),
     ForkPoint (..),
+    ResumeOptions (..),
     InitWorkflowCaller (..),
     NewQueue (..),
     NewQueue (..),
@@ -63,6 +64,7 @@ import DBOS.SystemDB
     DatabaseTime (..),
     WorkflowStatus (..),
     defaultForkOptions,
+    defaultResumeOptions,
     defaultQueueUpdate,
     defaultScheduleFilter,
     defaultScheduleUpdate,
@@ -159,7 +161,7 @@ workflowTests =
       testCase "cancelWorkflows echoes the ids it cancelled" $ do
         run (cancelWorkflows backend [WorkflowId "wf-1"] False Nothing Nothing) @?= Right [WorkflowId "wf-1"],
       testCase "resumeWorkflows echoes the ids it resumed" $ do
-        run (resumeWorkflows backend [WorkflowId "wf-1"] Nothing Nothing Nothing) @?= Right [WorkflowId "wf-1"],
+        run (resumeWorkflows backend [WorkflowId "wf-1"] defaultResumeOptions Nothing Nothing) @?= Right [WorkflowId "wf-1"],
       testCase "deleteWorkflows counts the ids it deleted" $ do
         run (deleteWorkflows backend [WorkflowId "wf-1", WorkflowId "wf-2"] False Nothing) @?= Right 2,
       testCase "renameApplication reports zero row counts" $ do
@@ -720,7 +722,7 @@ memTests =
           mem <- newMemDB
           _ <- orFailSim =<< initWorkflow mem (newWorkflow "wf-self") Nothing WorkflowIdReturnExisting
           _ <- orFailSim =<< cancelWorkflows mem [WorkflowId "wf-self"] False Nothing Nothing
-          refused <- resumeWorkflows mem [WorkflowId "wf-self"] (Just "q") Nothing (Just "wf-self")
+          refused <- resumeWorkflows mem [WorkflowId "wf-self"] (defaultResumeOptions {resumeQueueName = Just "q"}) Nothing (Just "wf-self")
           stayed <- orFailSim =<< getWorkflow mem (WorkflowId "wf-self")
           pure (refused, stayed)
         case refused of
@@ -806,7 +808,7 @@ memTests =
           let write = recordStep mem (WorkflowId "wf-why") 0 "late" (OutcomeOutput (Just "1")) Nothing Nothing created.initResultCreatorXid
           _ <- orFailSim =<< cancelWorkflows mem [WorkflowId "wf-why"] False Nothing Nothing
           cancelled <- write
-          _ <- orFailSim =<< resumeWorkflows mem [WorkflowId "wf-why"] Nothing Nothing Nothing
+          _ <- orFailSim =<< resumeWorkflows mem [WorkflowId "wf-why"] defaultResumeOptions Nothing Nothing
           handed <- write
           steps <- orFailSim =<< listSteps mem (WorkflowId "wf-why") True Nothing Nothing Nothing
           pure (cancelled, handed, steps)

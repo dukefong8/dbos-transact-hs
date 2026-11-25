@@ -54,44 +54,26 @@ module DBOS.Transact.DatasourceCases
   )
 where
 
-import DBOS.Internal.Prelude
-import DBOS.Internal.Transact.Context (withSystemDB)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as Text
-import DBOS.SystemDB (BackendErrorKind (..), NewWorkflow (..), SystemDB (..), newWorkflow)
-import DBOS.SystemDB qualified as SysDB
-import DBOS.Internal.Transact.Serialization (encodeWorkflowValue)
-import DBOS.Transact
-  (
-  DBOS,
-  DataSource (..),
-  EngineOnly,
-  Error (..),
-  IsolationLevel (..),
-  SerializedWorkflowValue (..),
-  TransactionConfig (..),
-  Tx (..),
-  WorkflowCtx,
-  WorkflowId (..),
-  WorkflowIdReusePolicy (..),
-  registerDataSource,
-  runNestedStep,
-  runTxOutside,
-  runTxStep,
-  transactionConfigDefault,
-  )
-import DBOS.Internal.SystemDB.Error (BackendError (..))
+import DBOS.Internal.Prelude
+import DBOS.Internal.SystemDB.Class (SystemDB (..))
+import DBOS.Internal.SystemDB.Error (BackendError (..), BackendErrorKind (..))
+import DBOS.Internal.SystemDB.Error qualified as SysDB
+import DBOS.Internal.SystemDB.Types (NewWorkflow (..), newWorkflow)
+import DBOS.Internal.Transact.Context (firstStepStatus, nextWorkflowMarker, withStep, withSystemDB)
 import DBOS.Internal.Transact.Datasource (RecordedOutcome (..))
 import DBOS.Internal.Transact.Datasource.Postgres (beginSql)
-import DBOS.Internal.Transact.Instance (clearCheckpoints)
 import DBOS.Internal.Transact.Error (encodeErrorText)
-import DBOS.Internal.Transact.Context (firstStepStatus, nextWorkflowMarker, withStep)
+import DBOS.Internal.Transact.Instance (clearCheckpoints)
+import DBOS.Internal.Transact.Serialization (encodeWorkflowValue)
+import DBOS.Transact (DBOS, DataSource (..), EngineOnly, Error (..), IsolationLevel (..), SerializedWorkflowValue (..), TransactionConfig (..), Tx (..), WorkflowCtx, WorkflowId (..), WorkflowIdReusePolicy (..), registerDataSource, runNestedStep, runTxOutside, runTxStep, transactionConfigDefault)
 
 -- | How a tree instantiation builds its world: contexts over any backend
 -- plus a fresh fake datasource per case (each case owns its rows).
 data DsFixture m = DsFixture
-  { dsFixtureRun :: forall a. Text -> (forall exec. WorkflowCtx exec m -> m a) -> m a,
+  { dsFixtureRun  :: forall a. Text -> (forall exec. WorkflowCtx exec m -> m a) -> m a,
     dsFixtureMkDs :: m (FakeDs m)
   }
 
@@ -99,7 +81,7 @@ data DsFixture m = DsFixture
 -- fixture (registration is open before launch on both stacks).
 data RegistryFixture m = RegistryFixture
   { rfDBOS :: DBOS m,
-    rfDs :: DsFixture m
+    rfDs   :: DsFixture m
   }
 
 -- | Run a case's transactions under a fresh scope: the rank-2 field is
@@ -111,13 +93,13 @@ runFixture (DsFixture run _) = run
 -- | The STM-backed fake: checkpoint rows, body-run counter, injected
 -- transient failures, and a one-shot simulated concurrent winner.
 data FakeDs m = FakeDs
-  { fakeSource :: DataSource m,
-    fakeRows :: StrictTVar m (Map (Text, Int) RecordedOutcome),
-    fakeNames :: StrictTVar m (Map (Text, Int) Text),
-    fakeRuns :: StrictTVar m Int,
-    fakeTransients :: StrictTVar m Int,
+  { fakeSource           :: DataSource m,
+    fakeRows             :: StrictTVar m (Map (Text, Int) RecordedOutcome),
+    fakeNames            :: StrictTVar m (Map (Text, Int) Text),
+    fakeRuns             :: StrictTVar m Int,
+    fakeTransients       :: StrictTVar m Int,
     fakeConnectionErrors :: StrictTVar m Int,
-    fakeConflictOnce :: StrictTVar m Bool
+    fakeConflictOnce     :: StrictTVar m Bool
   }
 
 widText :: WorkflowId -> Text
@@ -165,7 +147,7 @@ mkFakeDs = do
               case (pending > 0, dropped > 0) of
                 (True, _) -> atomically (modifyTVar transients (subtract 1)) >> pure (Left transientError)
                 (_, True) -> atomically (modifyTVar drops (subtract 1)) >> pure (Left connectionError)
-                _ -> Right <$> action fakeTx,
+                _         -> Right <$> action fakeTx,
             dsRecordOutput = \_tx wid name step output -> atomically $ do
               existing <- readTVar rows
               priorNames <- readTVar names
@@ -447,9 +429,9 @@ checkReadOnlyCommitsUnrecorded :: (Either (Error EngineOnly) Text, Either Backen
 checkReadOnlyCommitsUnrecorded (result, found) = do
   unless (result == Right "v") $ Left ("expected the read-only body to answer v, got: " <> show result)
   case found of
-    Right Nothing -> Right ()
+    Right Nothing  -> Right ()
     Right (Just _) -> Left "expected no checkpoint row for a read-only transaction"
-    Left err -> Left ("expected the checkpoint read to succeed, got: " <> show err)
+    Left err       -> Left ("expected the checkpoint read to succeed, got: " <> show err)
 
 -- | Both runs answer v1 with one body execution each: the replay finds
 -- nothing recorded and re-runs, which is safe for reads.

@@ -129,6 +129,8 @@ module DBOS.Transact
     forkFromInWorkflow,
     RewindOptions (..),
     defaultRewindOptions,
+    ResumeOptions (..),
+    defaultResumeOptions,
     rewindWorkflow,
     rewindWorkflows,
     rewindWorkflowInWorkflow,
@@ -389,4 +391,4 @@ import DBOS.Internal.Transact.Stream (ReadStreamOptions (..), StreamReader, clos
 import DBOS.Internal.Transact.Wait (joinWorkflows, selectWorkflow, waitForFirstWorkflow, waitForWorkflow, waitForWorkflows)
 import DBOS.Internal.Transact.Workflow (DuplicationPolicy (..), QueueRequest (..), RunOptions (..), StartOptions (..), Timeout (..), WorkflowRef, enqueueWorkflowByNameInWorkflow, queueRequestNew, runOptionsDefault, startChildWorkflow, startOptionsDefault, validateEnqueue)
 
-import DBOS.Internal.SystemDB.Types (AppScope (..), ApplicationVersion (..), AttributeUpdate (..), Change (..), Duration, ForkOptions (..), ForkPoint (..), IdempotencyKey (..), IdleTransactionTimeout (..), PollingConcurrency (PollingDefault, PollingUnlimited), RateLimit (..), RewindOptions (..), EncodedSendMessage (..), Serialization (..), SerializedWorkflowValue (..), Timestamp, Topic (..), VersionInfo (..), WorkflowDelay (..), WorkflowFilter (..), WorkflowId (..), WorkflowIdReusePolicy (..), QualifiedWorkflowName, WorkflowName (..), WorkflowRecord (..), WorkflowStatus (..), defaultForkOptions, defaultRewindOptions, defaultWorkflowFilter, isTerminal, instanceQualifiedWorkflowName, methodQualifiedWorkflowName, millisDuration, newQualifiedWorkflowName, pollingAtMost, secondsDuration, timestampFromEpochMs, timestampToEpochMs, workflowStatusText)
+import DBOS.Internal.SystemDB.Types (AppScope (..), ApplicationVersion (..), AttributeUpdate (..), Change (..), Duration, ForkOptions (..), ForkPoint (..), IdempotencyKey (..), IdleTransactionTimeout (..), PollingConcurrency (PollingDefault, PollingUnlimited), RateLimit (..), ResumeOptions (..), RewindOptions (..), EncodedSendMessage (..), Serialization (..), SerializedWorkflowValue (..), Timestamp, Topic (..), VersionInfo (..), WorkflowDelay (..), WorkflowFilter (..), WorkflowId (..), WorkflowIdReusePolicy (..), QualifiedWorkflowName, WorkflowName (..), WorkflowRecord (..), WorkflowStatus (..), defaultForkOptions, defaultResumeOptions, defaultRewindOptions, defaultWorkflowFilter, isTerminal, instanceQualifiedWorkflowName, methodQualifiedWorkflowName, millisDuration, newQualifiedWorkflowName, pollingAtMost, secondsDuration, timestampFromEpochMs, timestampToEpochMs, workflowStatusText)

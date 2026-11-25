@@ -48,6 +48,7 @@ common commons
     pqi-ffi,
     rerefined,
     safe-wild-cards,
+    SHA,
     stm-chans,
     stm-containers,
     strict-wrapper,

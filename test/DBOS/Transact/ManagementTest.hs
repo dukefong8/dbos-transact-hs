@@ -38,6 +38,8 @@ import DBOS.SystemDB
     WorkflowRecord (..),
     WorkflowStatus (..),
     defaultForkOptions,
+    defaultResumeOptions,
+    ResumeOptions (..),
     defaultWorkflowFilter,
     forkNew,
     getWorkflow,
@@ -322,7 +324,7 @@ tests =
           case enqueued of
             Left err -> fail (show err)
             Right _ -> pure ()
-          resumed <- resumeWorkflows dbos [wid] (Just ("to-" <> suffix))
+          resumed <- resumeWorkflows dbos [wid] (defaultResumeOptions {resumeQueueName = Just ("to-" <> suffix)})
           resumed @?= Right [wid]
           WorkflowRecord {workflowRecordQueueName = queue} <- readRow getBackend wid
           queue @?= Just ("to-" <> suffix),
@@ -599,7 +601,7 @@ tests =
                 case cancelled of
                   Left err -> pure (Left err)
                   Right _ -> do
-                    resumed <- resumeWorkflowsInWorkflow wctx [WorkflowId target] (Just runQueue)
+                    resumed <- resumeWorkflowsInWorkflow wctx [WorkflowId target] (defaultResumeOptions {resumeQueueName = Just runQueue})
                     case resumed of
                       Left err -> pure (Left err)
                       Right _ -> pure (Right ())
